@@ -35,6 +35,7 @@ export const GET_CHARGING_STATION_BY_ID_QUERY = gql`
         evseId
         physicalReference
         removed
+        ocpiStatus
         createdAt
         updatedAt
         evseTypeId
@@ -52,7 +53,6 @@ export const GET_CHARGING_STATION_BY_ID_QUERY = gql`
         info
         vendorId
         vendorErrorCode
-        disableOCPI
         createdAt
         updatedAt
       }
