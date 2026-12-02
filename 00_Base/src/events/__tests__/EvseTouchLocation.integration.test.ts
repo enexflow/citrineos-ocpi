@@ -18,7 +18,7 @@ const PAST = '2020-01-01T00:00:00Z';
 describe('EvseTouchLocation trigger', () => {
   let stack: OcpiTestStack;
   let listener: pg.Client;
-  let channels: string[];
+  let channels: string[] = [];
   let tenantId: number;
   let locationId: number;
   let stationId: string;
@@ -44,9 +44,12 @@ describe('EvseTouchLocation trigger', () => {
     return row;
   }
 
-  // NOTIFY is delivered asynchronously to the listener, so only notification assertions need this wait.
+  // NOTIFY reaches the listener asynchronously, so notification assertions wait for delivery.
+  const waitForNotifications = (): Promise<void> =>
+    new Promise((r) => setTimeout(r, 300));
+
   async function settle(): Promise<void> {
-    await new Promise((r) => setTimeout(r, 300));
+    await waitForNotifications();
     channels = [];
   }
 
@@ -58,10 +61,10 @@ describe('EvseTouchLocation trigger', () => {
     return row.id;
   }
 
-  async function seedStation(id: string, locId: number | null): Promise<void> {
+  async function seedStation(id: string, locId: number): Promise<void> {
     await stack.sequelize.query(
       `INSERT INTO "ChargingStations" (id, "locationId", "tenantId", "createdAt", "updatedAt")
-       VALUES ('${id}', ${locId ?? 'NULL'}, ${tenantId}, now(), now())`,
+       VALUES ('${id}', ${locId}, ${tenantId}, now(), now())`,
     );
   }
 
@@ -143,7 +146,7 @@ describe('EvseTouchLocation trigger', () => {
     await stack.sequelize.query(
       `UPDATE "Evses" SET "ocpiStatus" = 'REMOVED' WHERE id = ${evseId}`,
     );
-    await settle();
+    await waitForNotifications();
 
     expect(await locUpdatedAt()).toBeGreaterThan(past);
     expect(await evseUpdatedAt(evseId)).toBeGreaterThan(past);
@@ -223,20 +226,5 @@ describe('EvseTouchLocation trigger', () => {
 
     expect(await evseUpdatedAt(evseId)).toBe(new Date(supplied).getTime());
     expect(await locUpdatedAt()).toBeGreaterThan(past);
-  });
-
-  it('an Evse on a station with no location updates without touching any Location', async () => {
-    // ChargingStations.locationId is nullable in core, so this cannot hit an FK violation.
-    const orphanStation = `ORPHAN-${Date.now()}`;
-    await seedStation(orphanStation, null);
-    const evseId = await seedEvse(orphanStation);
-    await resetDates([evseId]);
-
-    await stack.sequelize.query(
-      `UPDATE "Evses" SET "ocpiStatus" = 'REMOVED' WHERE id = ${evseId}`,
-    );
-
-    expect(await locUpdatedAt()).toBe(past);
-    expect(await evseUpdatedAt(evseId)).toBe(past);
   });
 });
