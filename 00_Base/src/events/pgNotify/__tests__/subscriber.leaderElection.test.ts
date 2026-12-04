@@ -286,4 +286,24 @@ describe('PgNotifyEventSubscriber leader election', () => {
 
     await a.subscriber.shutdown();
   });
+
+  it('keeps consumers running across a Postgres reconnect when leader election is disabled', async () => {
+    const log: string[] = [];
+    const a = await startInstance(log, 'a', false);
+
+    a.client().crash();
+    await jest.advanceTimersByTimeAsync(0);
+    // Consumers do not depend on the pg connection: nothing restarts them after a reconnect.
+    expect(a.listener.onLost).not.toHaveBeenCalled();
+    // While disconnected, NOTIFYs are missed: do not report this instance as processing.
+    expect(a.subscriber.isLeader).toBe(false);
+
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(a.client().ended).toBe(false);
+    expect(a.client().queries).toContain(LISTEN);
+    expect(a.subscriber.isLeader).toBe(true);
+    expect(log).toEqual([]);
+
+    await a.subscriber.shutdown();
+  });
 });

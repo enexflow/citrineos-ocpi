@@ -250,7 +250,11 @@ export class PgNotifyEventSubscriber implements IDtoEventSubscriber {
     clearTimeout(this._campaignTimer);
     this._callDisconnectHandlers();
 
-    if (this._isLeader) {
+    if (!this._electionEnabled) {
+      // Consumers were started at boot and do not depend on this connection: keep them, or
+      // nothing would restart them after the reconnect. NOTIFYs are missed until then.
+      this._processing = false;
+    } else if (this._isLeader) {
       // The session is gone, so Postgres has released the lock already.
       this._logger.warn(
         'Lost event-processing leadership (Postgres connection lost)',
