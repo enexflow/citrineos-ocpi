@@ -27,9 +27,20 @@ import {
   getTransactionForBroadcast,
   getTokenOwnerPartnerId,
 } from './sessionBroadcastHelpers.js';
+import {
+  catchUpSettingsFromConfig,
+  TransactionEndCatchUp,
+} from './TransactionEndCatchUp.js';
+export {
+  TransactionEndCatchUp,
+  catchUpSettingsFromConfig,
+} from './TransactionEndCatchUp.js';
 
 @Service()
 export class SessionsModule extends AbstractDtoModule implements OcpiModule {
+  /** Undefined when disabled in config (events.catchUp.enabled = false). */
+  readonly transactionEndCatchUp?: TransactionEndCatchUp;
+
   constructor(
     @Inject(OcpiConfigToken) config: OcpiConfig,
     logger: Logger<ILogObj>,
@@ -38,6 +49,29 @@ export class SessionsModule extends AbstractDtoModule implements OcpiModule {
     readonly cdrBroadcaster: CdrBroadcaster,
   ) {
     super(config, new RabbitMqDtoReceiver(config, logger), logger);
+    const catchUpConfig = config.events?.catchUp;
+    if (catchUpConfig?.enabled ?? true) {
+      this.transactionEndCatchUp = new TransactionEndCatchUp(
+        ocpiGraphqlClient,
+        this._logger,
+        catchUpSettingsFromConfig(catchUpConfig),
+        (id) => this.finishTransactionById(id),
+      );
+    }
+  }
+
+  /**
+   * Event handlers and the transaction-end catch-up run together: only on the instance that
+   * processes events (the leader).
+   */
+  async initHandlers(): Promise<void> {
+    await super.initHandlers();
+    this.transactionEndCatchUp?.start();
+  }
+
+  async stopHandlers(): Promise<void> {
+    await this.transactionEndCatchUp?.stop();
+    await super.stopHandlers();
   }
 
   getController(): any {
@@ -52,6 +86,7 @@ export class SessionsModule extends AbstractDtoModule implements OcpiModule {
 
   async shutdown(): Promise<void> {
     this._logger.info('Shutting down Sessions Module...');
+    await this.transactionEndCatchUp?.stop();
     await super.shutdown();
   }
 
@@ -144,11 +179,34 @@ export class SessionsModule extends AbstractDtoModule implements OcpiModule {
     );
     if (transactionDto.isActive === false) {
       this._logger.info(`Transaction is no longer active: ${event._eventId}`);
-
-      await this.cdrBroadcaster.broadcastPostCdr(fullTransaction);
-
-      this.sessionBroadcaster.clearSessionBroadcastDedupe(fullTransaction);
+      await this.finishTransaction(fullTransaction);
     }
+  }
+
+  /** End of a transaction, after its final session update: send the CDR, forget the dedupe. */
+  private async finishTransaction(transaction: TransactionDto): Promise<void> {
+    await this.cdrBroadcaster.broadcastPostCdr(transaction);
+    this.sessionBroadcaster.clearSessionBroadcastDedupe(transaction);
+  }
+
+  /**
+   * Catch-up of a transaction whose end event was lost: the same steps as the end branch of
+   * handleTransactionUpdate, from the stored row.
+   */
+  async finishTransactionById(id: number): Promise<void> {
+    const transaction = await getTransactionForBroadcast(
+      this.ocpiGraphqlClient,
+      this._logger,
+      id,
+      'catch-up',
+    );
+    if (!transaction) return;
+    await this.sessionBroadcaster.broadcastPatchSession(
+      transaction.tenant!,
+      transaction,
+      getTokenOwnerPartnerId(transaction),
+    );
+    await this.finishTransaction(transaction);
   }
 
   // @AsDtoEventHandler(
