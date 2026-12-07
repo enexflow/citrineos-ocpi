@@ -1137,7 +1137,6 @@ export type RescheduleGireveRetryMutationVariables = Exact<{
   attemptCount: Scalars['Int']['input'];
   nextRetryAt: Scalars['timestamptz']['input'];
   lastError: Scalars['String']['input'];
-  now: Scalars['timestamptz']['input'];
 }>;
 
 

@@ -35,6 +35,12 @@ import {
 
 export type GireveRetryResourceType = 'session' | 'tariff' | 'cdr';
 
+/**
+ * How long the start of the last successful push of a resource is kept. Longer than any push
+ * can take before it fails, so a slow failure always finds the success that overtook it.
+ */
+export const GIREVE_LAST_SUCCESS_TTL_MS = 10 * 60 * 1000;
+
 export interface GireveRetryKey {
   partnerTenantPartnerId: number;
   moduleId: ModuleId;
@@ -54,6 +60,8 @@ export interface UpsertGireveRetryInput {
   ocpiPath?: string;
   payload: unknown;
   lastError: string;
+  /** When the failed push started: stored as the row's updatedAt (see supersedePending). */
+  pushStartedAt: Date;
 }
 
 export type GireveRetryQueueItem = {
@@ -74,6 +82,12 @@ export type GireveRetryQueueItem = {
 
 @Service()
 export class GireveBroadcastRetryOutbox {
+  /**
+   * Start of the last successful push per resource, in insertion order (oldest first). In
+   * memory: lost on restart, and only this process's pushes (one OCPI consumer, see #142).
+   */
+  private readonly lastSuccessStartedAt = new Map<string, number>();
+
   constructor(
     private readonly ocpiGraphqlClient: OcpiGraphqlClient,
     private readonly logger: Logger<ILogObj>,
@@ -103,6 +117,27 @@ export class GireveBroadcastRetryOutbox {
    */
   async upsertOnFailure(input: UpsertGireveRetryInput): Promise<void> {
     const now = new Date();
+
+    // A newer push of this resource already succeeded and its supersede may have run: queuing
+    // this older payload now would replay it over the newer state (slow push overtaken).
+    const lastSuccess = this.lastSuccessStartedAt.get(retryKeyString(input));
+    if (
+      lastSuccess !== undefined &&
+      lastSuccess > input.pushStartedAt.getTime()
+    ) {
+      this.logger.info(
+        'Gireve retry outbox: failed push not queued (a newer push already succeeded)',
+        {
+          moduleId: input.moduleId,
+          resourceType: input.resourceType,
+          resourceId: input.resourceId,
+          partnerTenantPartnerId: input.partnerTenantPartnerId,
+          pushStartedAt: input.pushStartedAt.toISOString(),
+          lastSuccessStartedAt: new Date(lastSuccess).toISOString(),
+        },
+      );
+      return;
+    }
 
     const findQuery = FIND_GIREVE_RETRY_QUEUE;
 
@@ -148,6 +183,7 @@ export class GireveBroadcastRetryOutbox {
         ocpiPath: input.ocpiPath ?? null,
         payload,
         now,
+        pushStartedAt: input.pushStartedAt,
         nextRetryAt,
         lastError: input.lastError,
       });
@@ -176,7 +212,7 @@ export class GireveBroadcastRetryOutbox {
 
     await this.ocpiGraphqlClient.request(updateQuery, {
       id: existingRow.id,
-      updatedAt: now,
+      updatedAt: input.pushStartedAt,
       nextRetryAt,
       payload,
       ocpiPath: input.ocpiPath ?? null,
@@ -209,6 +245,8 @@ export class GireveBroadcastRetryOutbox {
     key: GireveRetryKey,
     pushStartedAt: Date,
   ): Promise<number> {
+    // Synchronously, before the mutation: an older push failing from now on is not queued.
+    this.recordSuccess(key, pushStartedAt);
     const now = new Date();
     const res = await this.ocpiGraphqlClient.request<
       SupersedePendingGireveRetryMutationResult,
@@ -231,6 +269,22 @@ export class GireveBroadcastRetryOutbox {
       );
     }
     return superseded;
+  }
+
+  private recordSuccess(key: GireveRetryKey, pushStartedAt: Date): void {
+    const id = retryKeyString(key);
+    const startedAt = Math.max(
+      pushStartedAt.getTime(),
+      this.lastSuccessStartedAt.get(id) ?? 0,
+    );
+    // Re-insert so the Map stays ordered by recency, then drop expired entries from the front
+    this.lastSuccessStartedAt.delete(id);
+    this.lastSuccessStartedAt.set(id, startedAt);
+    const expiredBefore = Date.now() - GIREVE_LAST_SUCCESS_TTL_MS;
+    for (const [oldId, oldStartedAt] of this.lastSuccessStartedAt) {
+      if (oldStartedAt >= expiredBefore) break;
+      this.lastSuccessStartedAt.delete(oldId);
+    }
   }
 
   /**
@@ -305,14 +359,12 @@ export class GireveBroadcastRetryOutbox {
         attemptCount: number;
         nextRetryAt: Date;
         lastError: string;
-        now: Date;
       }
     >(mutation, {
       id,
       attemptCount,
       nextRetryAt,
       lastError,
-      now: new Date(),
     });
 
     if ((res.update_GireveBroadcastRetryQueues?.affected_rows ?? 0) === 0) {
@@ -322,4 +374,13 @@ export class GireveBroadcastRetryOutbox {
       );
     }
   }
+}
+
+function retryKeyString(key: GireveRetryKey): string {
+  return [
+    key.partnerTenantPartnerId,
+    key.moduleId,
+    key.resourceType,
+    key.resourceId,
+  ].join('|');
 }
