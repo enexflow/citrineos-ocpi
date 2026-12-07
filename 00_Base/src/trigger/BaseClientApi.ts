@@ -84,6 +84,11 @@ export interface BroadcastParams<T extends ZodTypeAny> {
   ) => boolean;
   ocpiToCountryCode?: string | null;
   ocpiToPartyId?: string | null;
+  /**
+   * false keeps a failed push to Gireve out of the retry outbox (default true). Gireve only
+   * wants the initial (ACTIVE) and final (COMPLETED) session updates retried.
+   */
+  gireveRetry?: boolean;
 }
 
 export interface TriggerRequestOptions extends IRequestOptions {
@@ -390,6 +395,7 @@ export abstract class BaseClientApi {
       partnerFilter,
       ocpiToCountryCode,
       ocpiToPartyId,
+      gireveRetry = true,
     } = params;
     this.logger.info(
       `Broadcasting to clients for ${moduleId}_${interfaceRole}`,
@@ -483,7 +489,12 @@ export abstract class BaseClientApi {
         // Best-effort: store failed Gireve pushes in an outbox so a worker can retry them later.
         try {
           const retryKey = this.gireveRetryKey(partner, moduleId, body, path);
-          if (retryKey) {
+          if (retryKey && !gireveRetry) {
+            this.logger.info(
+              'Gireve retry outbox: failed push not queued (not a retried update)',
+              retryKey,
+            );
+          } else if (retryKey) {
             await this.gireveBroadcastRetryOutbox.upsertOnFailure({
               ...retryKey,
               cpoCountryCode,

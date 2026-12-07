@@ -197,6 +197,71 @@ describe('Gireve broadcast retry mechanism', () => {
     });
   });
 
+  describe('gireveRetry: false (session update Gireve does not want retried)', () => {
+    it('does not queue the failed push', async () => {
+      const { BaseClientApi } = require('../../trigger/BaseClientApi');
+      const { HttpMethod } = require('@zetra/citrineos-base');
+      const upsertOnFailure = jest.fn().mockResolvedValue(undefined);
+
+      class FailingClientApi extends BaseClientApi {
+        // eslint-disable-next-line class-methods-use-this
+        getUrl(): string {
+          return 'https://example.com';
+        }
+
+        async request(): Promise<any> {
+          throw new Error('non-2xx');
+        }
+      }
+
+      const api = new FailingClientApi() as any;
+      api.logger = {
+        info: jest.fn(),
+        debug: jest.fn(),
+        warn: jest.fn(),
+        error: jest.fn(),
+      };
+      api.ocpiGraphqlClient = {
+        request: jest.fn().mockResolvedValue({
+          TenantPartners: [
+            {
+              id: 7,
+              countryCode: 'FR',
+              partyId: '007',
+              awsSecretCertificateArn: null,
+              partnerProfileOCPI: {
+                roles: [{ role: 'EMSP' }],
+                endpoints: [
+                  {
+                    identifier: 'sessions_RECEIVER',
+                    url: 'https://example.com',
+                  },
+                ],
+                credentials: { token: 'dummy' },
+              },
+            },
+          ],
+        }),
+      };
+      api.partnerMtlsCertificateService = {} as any;
+      api.gireveBroadcastRetryOutbox = { upsertOnFailure };
+
+      await api.broadcastToClients({
+        cpoCountryCode: 'FR',
+        cpoPartyId: 'ZET',
+        moduleId: ModuleId.Sessions,
+        interfaceRole: InterfaceRole.RECEIVER,
+        httpMethod: HttpMethod.Put,
+        schema: OcpiEmptyResponseSchema,
+        body: { id: 'sess-001', status: 'PENDING' },
+        path: '/FR/ZET/sess-001',
+        gireveRetry: false,
+      } as any);
+
+      expect(upsertOnFailure).not.toHaveBeenCalled();
+    });
+  });
+
   // A failed push leaves a pending retry with that (older) payload; once a newer push of the
   // same resource succeeds, replaying it would overwrite the newer state at Gireve
   // (e.g. a COMPLETED session set back to ACTIVE).

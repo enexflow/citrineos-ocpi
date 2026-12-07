@@ -316,3 +316,26 @@ describe('SessionBroadcastDedupeService.runExclusive', () => {
     await first;
   });
 });
+
+describe('SessionBroadcastDedupeService ACTIVE delivered', () => {
+  let service: SessionBroadcastDedupeService;
+
+  beforeEach(() => {
+    service = new SessionBroadcastDedupeService({
+      debug: jest.fn(),
+    } as never);
+  });
+
+  it('is kept per partner and dropped by clear', () => {
+    expect(service.hasActiveDelivered(TX_ID, PARTNER_ID)).toBe(false);
+
+    service.markActiveDelivered(TX_ID, PARTNER_ID);
+
+    expect(service.hasActiveDelivered(TX_ID, PARTNER_ID)).toBe(true);
+    expect(service.hasActiveDelivered(TX_ID, PARTNER_ID + 1)).toBe(false);
+
+    service.clear(TX_ID);
+
+    expect(service.hasActiveDelivered(TX_ID, PARTNER_ID)).toBe(false);
+  });
+});
