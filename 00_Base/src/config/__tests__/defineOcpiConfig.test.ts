@@ -96,6 +96,21 @@ describe('defineOcpiConfig', () => {
     });
   });
 
+  it('reads transaction-end catch-up settings from env vars', () => {
+    process.env.CITRINEOS_OCPI_EVENTS_CATCHUP_ENABLED = 'false';
+    process.env.CITRINEOS_OCPI_EVENTS_CATCHUP_INTERVALSECONDS = '300';
+    process.env.CITRINEOS_OCPI_EVENTS_CATCHUP_NOTBEFORE =
+      '2026-12-10T00:00:00Z';
+
+    const config = defineOcpiConfig(structuredClone(minimalConfig));
+
+    expect(config.events?.catchUp).toEqual({
+      enabled: false,
+      intervalSeconds: 300,
+      notBefore: '2026-12-10T00:00:00Z',
+    });
+  });
+
   it('leaves leader election unset by default (enabled in code)', () => {
     const config = defineOcpiConfig(structuredClone(minimalConfig));
 

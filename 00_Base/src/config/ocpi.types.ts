@@ -39,6 +39,26 @@ export const eventsConfigSchema = z
         retryIntervalSeconds: z.number().int().positive().default(3).optional(),
       })
       .optional(),
+    /**
+     * Catch-up for transaction ends whose event was lost (e.g. during a failover): on the event
+     * leader, periodically sends the final session update and the CDR of roaming transactions
+     * that ended without a CDR row.
+     */
+    catchUp: z
+      .object({
+        enabled: z.boolean().default(true).optional(),
+        /** Time between the end of a run and the start of the next one. */
+        intervalSeconds: z.number().int().positive().default(600).optional(),
+        /** Oldest transaction end looked at. */
+        lookbackSeconds: z.number().int().positive().default(86_400).optional(),
+        /** Younger transaction ends are left to the live event handler. */
+        minAgeSeconds: z.number().int().positive().default(300).optional(),
+        /** ISO date: transactions that ended before it are never caught up. */
+        notBefore: z.string().datetime({ offset: true }).optional(),
+        /** Page size when listing the ended transactions of the window. */
+        batchSize: z.number().int().positive().default(200).optional(),
+      })
+      .optional(),
   })
   .optional();
 

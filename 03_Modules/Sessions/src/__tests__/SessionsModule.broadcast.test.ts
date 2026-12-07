@@ -91,6 +91,8 @@ jest.mock('@citrineos/ocpi-base', () => {
     async shutdown(): Promise<void> {
       await this._receiver.shutdown();
     }
+    async initHandlers(): Promise<void> {}
+    async stopHandlers(): Promise<void> {}
   }
 
   class RabbitMqDtoReceiver {
@@ -123,6 +125,9 @@ jest.mock('@citrineos/ocpi-base', () => {
     CdrBroadcaster,
     OcpiGraphqlClient,
     GET_TRANSACTION_FOR_BROADCAST_QUERY: 'GET_TRANSACTION_FOR_BROADCAST_QUERY',
+    FIND_ENDED_ROAMING_TRANSACTIONS_QUERY:
+      'FIND_ENDED_ROAMING_TRANSACTIONS_QUERY',
+    FIND_CDRS_BY_TRANSACTION_IDS_QUERY: 'FIND_CDRS_BY_TRANSACTION_IDS_QUERY',
     logDbBroadcast: jest.fn(),
   };
 });
@@ -327,6 +332,66 @@ describe('SessionsModule broadcast wiring', () => {
       expect(clearDedupe).toHaveBeenCalledWith(
         expect.objectContaining({ id: 501, tenant }),
       );
+    });
+  });
+
+  describe('transaction-end catch-up', () => {
+    it('finishTransactionById sends the final session update, then the CDR, then clears the dedupe', async () => {
+      const ended = { ...baseTransaction, isActive: false };
+      mockOcpiGraphqlClient.request.mockResolvedValueOnce({
+        Transactions: [ended],
+      });
+      const order: string[] = [];
+      broadcastPatchSession.mockImplementation(async () => {
+        order.push('session');
+      });
+      broadcastPostCdr.mockImplementation(async () => {
+        order.push('cdr');
+      });
+
+      await mod.finishTransactionById(501);
+
+      expect(mockOcpiGraphqlClient.request).toHaveBeenCalledWith(
+        'GET_TRANSACTION_FOR_BROADCAST_QUERY',
+        { id: 501 },
+      );
+      expect(broadcastPatchSession).toHaveBeenCalledWith(tenant, ended, 42);
+      expect(broadcastPostCdr).toHaveBeenCalledWith(ended);
+      expect(order).toEqual(['session', 'cdr']);
+      expect(clearDedupe).toHaveBeenCalledWith(ended);
+    });
+
+    it('finishTransactionById does nothing when the transaction is gone', async () => {
+      mockOcpiGraphqlClient.request.mockResolvedValueOnce({ Transactions: [] });
+
+      await mod.finishTransactionById(501);
+
+      expect(broadcastPatchSession).not.toHaveBeenCalled();
+      expect(broadcastPostCdr).not.toHaveBeenCalled();
+    });
+
+    it('starts with the event handlers and stops with them (leader only)', async () => {
+      const catchUp = mod.transactionEndCatchUp!;
+      const start = jest.spyOn(catchUp, 'start').mockImplementation(() => {});
+      const stop = jest.spyOn(catchUp, 'stop').mockResolvedValue(undefined);
+
+      await mod.initHandlers();
+      expect(start).toHaveBeenCalledTimes(1);
+
+      await mod.stopHandlers();
+      expect(stop).toHaveBeenCalledTimes(1);
+    });
+
+    it('is not created when disabled in config', () => {
+      const disabled = new SessionsModule(
+        { events: { catchUp: { enabled: false } } } as OcpiConfig,
+        new Logger({ type: 'hidden' }),
+        mockOcpiGraphqlClient as never,
+        {} as never,
+        {} as never,
+      );
+
+      expect(disabled.transactionEndCatchUp).toBeUndefined();
     });
   });
 });
