@@ -1116,6 +1116,21 @@ export type MarkGireveRetrySentMutationResult = {
   } | null
 };
 
+export type SupersedePendingGireveRetryMutationVariables = Exact<{
+  moduleId: Scalars['String']['input'];
+  partnerTenantPartnerId: Scalars['Int']['input'];
+  resourceType: Scalars['String']['input'];
+  resourceId: Scalars['String']['input'];
+  sentAt: Scalars['timestamptz']['input'];
+}>;
+
+
+export type SupersedePendingGireveRetryMutationResult = {
+  update_GireveBroadcastRetryQueues?: {
+    affected_rows: number
+  } | null
+};
+
 export type RescheduleGireveRetryMutationVariables = Exact<{
   id: Scalars['uuid']['input'];
   attemptCount: Scalars['Int']['input'];

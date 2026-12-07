@@ -757,3 +757,30 @@ describe('SessionMapper.getChargingPeriodsEnd', () => {
     ).toEqual(new Date(0));
   });
 });
+
+describe('SessionMapper.getTransactionStatus', () => {
+  const mapper = new SessionMapper(
+    new Logger({ type: 'hidden' }),
+    {} as LocationsService,
+    {} as OcpiGraphqlClient,
+  );
+  const statusOf = (transaction: Partial<TransactionDto>) =>
+    (mapper as any).getTransactionStatus(transaction);
+
+  it('is COMPLETED once the session ended, even with the EV still connected', () => {
+    expect(
+      statusOf({
+        chargingState: 'EVConnected' as any,
+        endTime: '2026-12-04T17:19:00.000Z',
+      }),
+    ).toBe('COMPLETED');
+  });
+
+  it('is PENDING while the EV is connected and the session has not ended', () => {
+    expect(statusOf({ chargingState: 'EVConnected' as any })).toBe('PENDING');
+  });
+
+  it('is ACTIVE while charging', () => {
+    expect(statusOf({ chargingState: 'Charging' as any })).toBe('ACTIVE');
+  });
+});

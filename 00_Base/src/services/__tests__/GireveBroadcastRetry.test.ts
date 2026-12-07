@@ -197,6 +197,127 @@ describe('Gireve broadcast retry mechanism', () => {
     });
   });
 
+  // A failed push leaves a pending retry with that (older) payload; once a newer push of the
+  // same resource succeeds, replaying it would overwrite the newer state at Gireve
+  // (e.g. a COMPLETED session set back to ACTIVE).
+  describe('supersedePending (successful push)', () => {
+    const succeededPush = async ({
+      httpMethod,
+      partner = { countryCode: 'FR', partyId: '007' },
+      supersedePending = jest.fn().mockResolvedValue(1),
+    }: {
+      httpMethod: string;
+      partner?: { countryCode: string; partyId: string };
+      supersedePending?: jest.Mock;
+    }) => {
+      const { BaseClientApi } = require('../../trigger/BaseClientApi');
+      const upsertOnFailure = jest.fn().mockResolvedValue(undefined);
+
+      class SucceedingClientApi extends BaseClientApi {
+        // eslint-disable-next-line class-methods-use-this
+        getUrl(): string {
+          return 'https://example.com';
+        }
+
+        async request(): Promise<any> {
+          return OCPI_SUCCESS;
+        }
+      }
+
+      const api = new SucceedingClientApi() as any;
+      api.logger = {
+        info: jest.fn(),
+        debug: jest.fn(),
+        warn: jest.fn(),
+        error: jest.fn(),
+      };
+      api.ocpiGraphqlClient = {
+        request: jest.fn().mockResolvedValue({
+          TenantPartners: [
+            {
+              id: 7,
+              ...partner,
+              awsSecretCertificateArn: null,
+              partnerProfileOCPI: {
+                roles: [{ role: 'EMSP' }],
+                endpoints: [
+                  {
+                    identifier: 'sessions_RECEIVER',
+                    url: 'https://example.com',
+                  },
+                ],
+                credentials: { token: 'dummy' },
+              },
+            },
+          ],
+        }),
+      };
+      api.partnerMtlsCertificateService = {} as any;
+      api.gireveBroadcastRetryOutbox = { upsertOnFailure, supersedePending };
+
+      const responses = await api.broadcastToClients({
+        cpoCountryCode: 'FR',
+        cpoPartyId: 'ZET',
+        moduleId: ModuleId.Sessions,
+        interfaceRole: InterfaceRole.RECEIVER,
+        httpMethod,
+        schema: OcpiEmptyResponseSchema,
+        body: { id: 'FR*ZET*R004556', status: 'COMPLETED' },
+        path: `/FR/ZET/${encodeURIComponent('FR*ZET*R004556')}`,
+      } as any);
+
+      return { responses, supersedePending, upsertOnFailure };
+    };
+
+    it('retires the pending retry of the resource a Gireve push just updated', async () => {
+      const { HttpMethod } = require('@zetra/citrineos-base');
+
+      const { supersedePending, upsertOnFailure } = await succeededPush({
+        httpMethod: HttpMethod.Put,
+      });
+
+      expect(supersedePending).toHaveBeenCalledWith({
+        partnerTenantPartnerId: 7,
+        moduleId: ModuleId.Sessions,
+        resourceType: 'session',
+        resourceId: 'FR*ZET*R004556',
+      });
+      expect(upsertOnFailure).not.toHaveBeenCalled();
+    });
+
+    it('keeps the pending retry after a PATCH, which does not carry the whole object', async () => {
+      const { HttpMethod } = require('@zetra/citrineos-base');
+
+      const { supersedePending } = await succeededPush({
+        httpMethod: HttpMethod.Patch,
+      });
+
+      expect(supersedePending).not.toHaveBeenCalled();
+    });
+
+    it('does nothing for a partner other than Gireve', async () => {
+      const { HttpMethod } = require('@zetra/citrineos-base');
+
+      const { supersedePending } = await succeededPush({
+        httpMethod: HttpMethod.Put,
+        partner: { countryCode: 'NL', partyId: 'MIL' },
+      });
+
+      expect(supersedePending).not.toHaveBeenCalled();
+    });
+
+    it('still returns the response when superseding fails', async () => {
+      const { HttpMethod } = require('@zetra/citrineos-base');
+
+      const { responses } = await succeededPush({
+        httpMethod: HttpMethod.Put,
+        supersedePending: jest.fn().mockRejectedValue(new Error('hasura down')),
+      });
+
+      expect(responses).toEqual([OCPI_SUCCESS]);
+    });
+  });
+
   describe('resourceIdFromPath', () => {
     it('decodes the last segment, and keeps one that is not valid encoding', () => {
       const { resourceIdFromPath } = require('../../trigger/BaseClientApi');

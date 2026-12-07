@@ -39,7 +39,11 @@ import {
   shouldBroadcastToPartner,
   isGirevePartner,
 } from '../util/helpers.js';
-import { GireveBroadcastRetryOutbox } from '../services/GireveBroadcastRetryOutbox.js';
+import {
+  GireveBroadcastRetryOutbox,
+  type GireveRetryKey,
+  type GireveRetryResourceType,
+} from '../services/GireveBroadcastRetryOutbox.js';
 
 import { appendFileSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
@@ -102,6 +106,24 @@ export function resourceIdFromPath(path: string): string | undefined {
     return decodeURIComponent(segment);
   } catch {
     return segment;
+  }
+}
+
+const GIREVE_RETRY_RESOURCE_TYPES: Partial<
+  Record<ModuleId, GireveRetryResourceType>
+> = {
+  [ModuleId.Sessions]: 'session',
+  [ModuleId.Cdrs]: 'cdr',
+  [ModuleId.Tariffs]: 'tariff',
+};
+
+function errorToString(e: unknown): string {
+  if (e instanceof Error) return e.stack ?? e.message;
+  if (typeof e === 'string') return e;
+  try {
+    return JSON.stringify(e);
+  } catch {
+    return String(e);
   }
 }
 
@@ -435,6 +457,23 @@ export abstract class BaseClientApi {
           ocpiToPartyId ?? undefined,
         );
         responses.push(response);
+
+        // Best-effort: a pending retry of this resource holds an older payload; replaying it
+        // after this push would overwrite the newer state at Gireve. PATCH is partial, so it
+        // does not replace a pending full object.
+        if (HttpMethodForPartner !== HttpMethod.Patch) {
+          try {
+            const retryKey = this.gireveRetryKey(partner, moduleId, body, path);
+            if (retryKey) {
+              await this.gireveBroadcastRetryOutbox.supersedePending(retryKey);
+            }
+          } catch (supersedeErr) {
+            this.logger.error(
+              'Failed to supersede Gireve retry outbox (best-effort)',
+              supersedeErr,
+            );
+          }
+        }
       } catch (e) {
         this.logger.error(
           `request failed for ${partner.countryCode}/${partner.partyId}`,
@@ -443,67 +482,26 @@ export abstract class BaseClientApi {
 
         // Best-effort: store failed Gireve pushes in an outbox so a worker can retry them later.
         try {
-          const isRetryableModule =
-            moduleId === ModuleId.Sessions ||
-            moduleId === ModuleId.Cdrs ||
-            moduleId === ModuleId.Tariffs;
-
-          const targetIsGireve = isGirevePartner({
-            countryCode: partner.countryCode,
-            partyId: partner.partyId,
-          });
-
-          if (isRetryableModule && targetIsGireve) {
-            const computedResourceId =
-              body && typeof body === 'object' && (body as any).id != null
-                ? String((body as any).id)
-                : path
-                  ? resourceIdFromPath(path)
-                  : undefined;
-
-            if (computedResourceId) {
-              const resourceType =
-                moduleId === ModuleId.Sessions
-                  ? 'session'
-                  : moduleId === ModuleId.Cdrs
-                    ? 'cdr'
-                    : 'tariff';
-
-              const lastError =
-                e instanceof Error
-                  ? (e.stack ?? e.message)
-                  : typeof e === 'string'
-                    ? e
-                    : (() => {
-                        try {
-                          return JSON.stringify(e);
-                        } catch {
-                          return String(e);
-                        }
-                      })();
-
-              await this.gireveBroadcastRetryOutbox.upsertOnFailure({
-                partnerTenantPartnerId: partner.id!,
-                cpoCountryCode,
-                cpoPartyId,
-                moduleId,
-                interfaceRole,
-                httpMethod: HttpMethodForPartner,
-                resourceType,
-                resourceId: computedResourceId,
-                ocpiPath: path,
-                payload: body ?? {},
-                lastError,
-              });
-            } else {
-              this.logger.warn(
-                'Gireve retry outbox: cannot compute resourceId, skipping',
-                {
-                  partner: `${partner.countryCode}/${partner.partyId}`,
-                  path,
-                },
-              );
-            }
+          const retryKey = this.gireveRetryKey(partner, moduleId, body, path);
+          if (retryKey) {
+            await this.gireveBroadcastRetryOutbox.upsertOnFailure({
+              ...retryKey,
+              cpoCountryCode,
+              cpoPartyId,
+              interfaceRole,
+              httpMethod: HttpMethodForPartner,
+              ocpiPath: path,
+              payload: body ?? {},
+              lastError: errorToString(e),
+            });
+          } else if (retryKey === null) {
+            this.logger.warn(
+              'Gireve retry outbox: cannot compute resourceId, skipping',
+              {
+                partner: `${partner.countryCode}/${partner.partyId}`,
+                path,
+              },
+            );
           }
         } catch (queueErr) {
           this.logger.error(
@@ -514,6 +512,44 @@ export abstract class BaseClientApi {
       }
     }
     return responses;
+  }
+
+  /**
+   * Retry outbox key of a push, shared by the failure path (upsert) and the success path
+   * (supersede) so both address the same row. undefined: the push is not retried (not a
+   * Gireve partner or not a retried module); null: it is, but no resourceId can be computed.
+   */
+  private gireveRetryKey(
+    partner: {
+      id?: number | null;
+      countryCode?: string | null;
+      partyId?: string | null;
+    },
+    moduleId: ModuleId,
+    body: unknown,
+    path: string | undefined,
+  ): GireveRetryKey | null | undefined {
+    const resourceType = GIREVE_RETRY_RESOURCE_TYPES[moduleId];
+    if (!resourceType || !isGirevePartner(partner)) return undefined;
+
+    const bodyId =
+      body && typeof body === 'object'
+        ? (body as { id?: unknown }).id
+        : undefined;
+    const resourceId =
+      bodyId != null
+        ? String(bodyId)
+        : path
+          ? resourceIdFromPath(path)
+          : undefined;
+    if (!resourceId) return null;
+
+    return {
+      partnerTenantPartnerId: partner.id!,
+      moduleId,
+      resourceType,
+      resourceId,
+    };
   }
 
   protected handleResponse<T extends ZodTypeAny>(

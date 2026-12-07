@@ -8,6 +8,7 @@ import { InterfaceRole } from '../../model/InterfaceRole';
 import { ModuleId } from '../../model/ModuleId';
 import { OcpiConfigToken } from '../../config/ocpi.types';
 import { GireveBroadcastRetryOutbox } from '../GireveBroadcastRetryOutbox';
+import { SUPERSEDE_PENDING_GIREVE_RETRY } from '../../graphql/queries/gireveBroadcastRetry.queries';
 
 jest.mock('@zetra/citrineos-base', () => ({
   HttpMethod: {
@@ -214,5 +215,37 @@ describe('GireveBroadcastRetryOutbox', () => {
       'Gireve retry outbox: released stale processing locks',
       expect.objectContaining({ released: 2 }),
     );
+  });
+
+  it('supersedes only the pending row of the pushed resource', async () => {
+    const mockOcpiGraphqlClient = {
+      request: jest.fn().mockResolvedValue({
+        update_GireveBroadcastRetryQueues: { affected_rows: 1 },
+      }),
+    };
+    const outbox = new GireveBroadcastRetryOutbox(
+      mockOcpiGraphqlClient as any,
+      mockLogger as any,
+    );
+
+    const superseded = await outbox.supersedePending({
+      partnerTenantPartnerId: 7,
+      moduleId: ModuleId.Sessions,
+      resourceType: 'session',
+      resourceId: 'FR*ZET*R004556',
+    });
+
+    expect(superseded).toBe(1);
+    const [mutation, variables] = mockOcpiGraphqlClient.request.mock.calls[0];
+    expect(mutation).toBe(SUPERSEDE_PENDING_GIREVE_RETRY);
+    expect(variables).toEqual({
+      moduleId: ModuleId.Sessions,
+      partnerTenantPartnerId: 7,
+      resourceType: 'session',
+      resourceId: 'FR*ZET*R004556',
+      sentAt: expect.any(Date),
+    });
+    // A processing row is being replayed right now: markSent/reschedule settle it.
+    expect(String(mutation)).toMatch(/status: \{ _eq: "pending" \}/);
   });
 });

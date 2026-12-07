@@ -169,6 +169,38 @@ export const MARK_GIREVE_RETRY_SENT = gql`
   }
 `;
 
+// A live push of the same resource succeeded: the pending payload is older, so replaying it
+// would overwrite the newer state at the partner. Only pending rows: a processing row is being
+// replayed by the worker right now and is settled by markSent/reschedule.
+export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
+  mutation SupersedePendingGireveRetry(
+    $moduleId: String!
+    $partnerTenantPartnerId: Int!
+    $resourceType: String!
+    $resourceId: String!
+    $sentAt: timestamptz!
+  ) {
+    update_GireveBroadcastRetryQueues(
+      where: {
+        moduleId: { _eq: $moduleId }
+        partnerTenantPartnerId: { _eq: $partnerTenantPartnerId }
+        resourceType: { _eq: $resourceType }
+        resourceId: { _eq: $resourceId }
+        status: { _eq: "pending" }
+      }
+      _set: {
+        status: "sent"
+        sentAt: $sentAt
+        lastError: null
+        lockedAt: null
+        updatedAt: $sentAt
+      }
+    ) {
+      affected_rows
+    }
+  }
+`;
+
 export const RESCHEDULE_GIREVE_RETRY = gql`
   mutation RescheduleGireveRetry(
     $id: uuid!

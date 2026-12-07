@@ -855,9 +855,14 @@ export class SessionMapper extends BaseTransactionMapper {
 
   private getTransactionStatus(transaction: TransactionDto): SessionStatus {
     // TODO: Implement other session status
+    // An ended session is COMPLETED (final) even if the EV is still plugged in: the station
+    // keeps chargingState EVConnected after the transaction stops.
+    if (transaction.endTime) {
+      return SessionStatus.COMPLETED;
+    }
     if (transaction.chargingState === ChargingStateEnum.EVConnected) {
       return SessionStatus.PENDING;
     }
-    return transaction.endTime ? SessionStatus.COMPLETED : SessionStatus.ACTIVE;
+    return SessionStatus.ACTIVE;
   }
 }
