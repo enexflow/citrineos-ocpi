@@ -271,11 +271,13 @@ describe('Gireve broadcast retry mechanism', () => {
       partner = { countryCode: 'FR', partyId: '007' },
       supersedePending = jest.fn().mockResolvedValue(1),
       partnerResponse = OCPI_SUCCESS,
+      onRequest,
     }: {
       httpMethod: string;
       partner?: { countryCode: string; partyId: string };
       supersedePending?: jest.Mock;
       partnerResponse?: { status_code: number };
+      onRequest?: () => void;
     }) => {
       const { BaseClientApi } = require('../../trigger/BaseClientApi');
       const upsertOnFailure = jest.fn().mockResolvedValue(undefined);
@@ -287,6 +289,7 @@ describe('Gireve broadcast retry mechanism', () => {
         }
 
         async request(): Promise<any> {
+          onRequest?.();
           return partnerResponse;
         }
       }
@@ -344,13 +347,58 @@ describe('Gireve broadcast retry mechanism', () => {
         httpMethod: HttpMethod.Put,
       });
 
-      expect(supersedePending).toHaveBeenCalledWith({
-        partnerTenantPartnerId: 7,
-        moduleId: ModuleId.Sessions,
-        resourceType: 'session',
-        resourceId: 'FR*ZET*R004556',
-      });
+      expect(supersedePending).toHaveBeenCalledWith(
+        {
+          partnerTenantPartnerId: 7,
+          moduleId: ModuleId.Sessions,
+          resourceType: 'session',
+          resourceId: 'FR*ZET*R004556',
+        },
+        expect.any(Date),
+      );
       expect(upsertOnFailure).not.toHaveBeenCalled();
+    });
+
+    // Rows written after this instant hold a newer failed push and must not be retired.
+    it('passes the time the push started, taken before the request', async () => {
+      const { HttpMethod } = require('@zetra/citrineos-base');
+      let requestedAt = 0;
+
+      const { supersedePending } = await succeededPush({
+        httpMethod: HttpMethod.Put,
+        onRequest: () => {
+          requestedAt = Date.now();
+        },
+      });
+
+      const pushStartedAt: Date = supersedePending.mock.calls[0][1];
+      expect(pushStartedAt.getTime()).toBeLessThanOrEqual(requestedAt);
+    });
+
+    // The GraphQL client has no timeout, and this wait holds the per-session send queue.
+    it('stops waiting for the supersede after SUPERSEDE_TIMEOUT_MS and logs it', async () => {
+      const { HttpMethod } = require('@zetra/citrineos-base');
+      const { SUPERSEDE_TIMEOUT_MS } = require('../../trigger/BaseClientApi');
+      jest.useFakeTimers();
+      try {
+        const pending = succeededPush({
+          httpMethod: HttpMethod.Put,
+          supersedePending: jest.fn(() => new Promise(() => undefined)),
+        });
+
+        await jest.advanceTimersByTimeAsync(SUPERSEDE_TIMEOUT_MS);
+        const { responses, logger } = await pending;
+
+        expect(responses).toEqual([OCPI_SUCCESS]);
+        expect(logger.error).toHaveBeenCalledWith(
+          'Failed to supersede Gireve retry outbox (best-effort)',
+          expect.objectContaining({
+            message: expect.stringContaining('timed out'),
+          }),
+        );
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     // handleResponse only throws on a non-2xx status: an OCPI error comes back as a response.

@@ -133,6 +133,29 @@ function errorToString(e: unknown): string {
   }
 }
 
+/** Max wait for the best-effort supersede mutation after a successful live push. */
+export const SUPERSEDE_TIMEOUT_MS = 3000;
+
+/** Rejects after ms; the underlying request is not cancelled and may still complete. */
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${ms} ms`)),
+      ms,
+    );
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export abstract class BaseClientApi {
   @Inject()
   protected logger!: Logger<ILogObj>;
@@ -444,6 +467,7 @@ export abstract class BaseClientApi {
       this.logger.debug(
         `Requesting partner ${partner.countryCode}_${partner.partyId}`,
       );
+      const pushStartedAt = new Date();
       try {
         const response = await this.request(
           cpoCountryCode,
@@ -492,7 +516,16 @@ export abstract class BaseClientApi {
           try {
             const retryKey = this.gireveRetryKey(partner, moduleId, body, path);
             if (retryKey) {
-              await this.gireveBroadcastRetryOutbox.supersedePending(retryKey);
+              // Bounded: this waits in the per-session send queue, and the GraphQL client has
+              // no timeout. A late mutation is still safe (pushStartedAt guard).
+              await withTimeout(
+                this.gireveBroadcastRetryOutbox.supersedePending(
+                  retryKey,
+                  pushStartedAt,
+                ),
+                SUPERSEDE_TIMEOUT_MS,
+                'supersede Gireve retry',
+              );
             }
           } catch (supersedeErr) {
             this.logger.error(

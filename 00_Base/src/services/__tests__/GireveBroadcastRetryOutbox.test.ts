@@ -8,7 +8,10 @@ import { InterfaceRole } from '../../model/InterfaceRole';
 import { ModuleId } from '../../model/ModuleId';
 import { OcpiConfigToken } from '../../config/ocpi.types';
 import { GireveBroadcastRetryOutbox } from '../GireveBroadcastRetryOutbox';
-import { SUPERSEDE_PENDING_GIREVE_RETRY } from '../../graphql/queries/gireveBroadcastRetry.queries';
+import {
+  RESCHEDULE_GIREVE_RETRY,
+  SUPERSEDE_PENDING_GIREVE_RETRY,
+} from '../../graphql/queries/gireveBroadcastRetry.queries';
 
 jest.mock('@zetra/citrineos-base', () => ({
   HttpMethod: {
@@ -134,44 +137,47 @@ describe('GireveBroadcastRetryOutbox', () => {
     );
   });
 
-  it('restarts the backoff when the deduped row was already sent', async () => {
-    const mockOcpiGraphqlClient = {
-      request: jest
-        .fn()
-        .mockResolvedValueOnce({
-          GireveBroadcastRetryQueues: [
-            { id: 'sent-id', status: 'sent', attemptCount: 5 },
-          ],
-        })
-        .mockResolvedValueOnce({
-          update_GireveBroadcastRetryQueues_by_pk: { id: 'sent-id' },
-        }),
-    };
+  it.each(['sent', 'superseded'])(
+    'restarts the backoff when the deduped row was already %s',
+    async (status) => {
+      const mockOcpiGraphqlClient = {
+        request: jest
+          .fn()
+          .mockResolvedValueOnce({
+            GireveBroadcastRetryQueues: [
+              { id: 'sent-id', status, attemptCount: 5 },
+            ],
+          })
+          .mockResolvedValueOnce({
+            update_GireveBroadcastRetryQueues_by_pk: { id: 'sent-id' },
+          }),
+      };
 
-    const outbox = new GireveBroadcastRetryOutbox(
-      mockOcpiGraphqlClient as any,
-      mockLogger as any,
-    );
+      const outbox = new GireveBroadcastRetryOutbox(
+        mockOcpiGraphqlClient as any,
+        mockLogger as any,
+      );
 
-    await outbox.upsertOnFailure({
-      partnerTenantPartnerId: 7,
-      cpoCountryCode: 'FR',
-      cpoPartyId: 'ZET',
-      moduleId: ModuleId.Sessions,
-      interfaceRole: InterfaceRole.RECEIVER,
-      httpMethod: HttpMethod.Patch,
-      resourceType: 'session',
-      resourceId: 'sess-001',
-      payload: { id: 'sess-001' },
-      lastError: 'non-2xx',
-    });
+      await outbox.upsertOnFailure({
+        partnerTenantPartnerId: 7,
+        cpoCountryCode: 'FR',
+        cpoPartyId: 'ZET',
+        moduleId: ModuleId.Sessions,
+        interfaceRole: InterfaceRole.RECEIVER,
+        httpMethod: HttpMethod.Patch,
+        resourceType: 'session',
+        resourceId: 'sess-001',
+        payload: { id: 'sess-001' },
+        lastError: 'non-2xx',
+      });
 
-    const updateCall = mockOcpiGraphqlClient.request.mock.calls[1];
-    expect(updateCall[1].attemptCount).toBe(0);
-    expect(
-      updateCall[1].nextRetryAt.getTime() - Date.now(),
-    ).toBeLessThanOrEqual(300 * 1000);
-  });
+      const updateCall = mockOcpiGraphqlClient.request.mock.calls[1];
+      expect(updateCall[1].attemptCount).toBe(0);
+      expect(
+        updateCall[1].nextRetryAt.getTime() - Date.now(),
+      ).toBeLessThanOrEqual(300 * 1000);
+    },
+  );
 
   it('claims due retries via the SQL claim function', async () => {
     const mockOcpiGraphqlClient = {
@@ -228,12 +234,16 @@ describe('GireveBroadcastRetryOutbox', () => {
       mockLogger as any,
     );
 
-    const superseded = await outbox.supersedePending({
-      partnerTenantPartnerId: 7,
-      moduleId: ModuleId.Sessions,
-      resourceType: 'session',
-      resourceId: 'FR*ZET*R004556',
-    });
+    const pushStartedAt = new Date('2026-12-07T10:00:00.000Z');
+    const superseded = await outbox.supersedePending(
+      {
+        partnerTenantPartnerId: 7,
+        moduleId: ModuleId.Sessions,
+        resourceType: 'session',
+        resourceId: 'FR*ZET*R004556',
+      },
+      pushStartedAt,
+    );
 
     expect(superseded).toBe(1);
     const [mutation, variables] = mockOcpiGraphqlClient.request.mock.calls[0];
@@ -243,9 +253,46 @@ describe('GireveBroadcastRetryOutbox', () => {
       partnerTenantPartnerId: 7,
       resourceType: 'session',
       resourceId: 'FR*ZET*R004556',
-      sentAt: expect.any(Date),
+      pushStartedAt,
+      now: expect.any(Date),
     });
     // A processing row is being replayed right now: markSent/reschedule settle it.
     expect(String(mutation)).toMatch(/status: \{ _eq: "pending" \}/);
+    // A row written after the push started holds a newer failed push (e.g. COMPLETED)
+    expect(String(mutation)).toMatch(/updatedAt: \{ _lte: \$pushStartedAt \}/);
+  });
+
+  // In an incident, a retired row must not look like a delivery.
+  it('marks a superseded row as superseded, never as sent', () => {
+    const mutation = String(SUPERSEDE_PENDING_GIREVE_RETRY);
+
+    expect(mutation).toMatch(/status: "superseded"/);
+    expect(mutation).not.toMatch(/"sent"/);
+    expect(mutation).not.toMatch(/sentAt/);
+  });
+
+  // The supersede guard compares updatedAt with the start of a live push: a reschedule must
+  // record when it wrote the row, not the (future) nextRetryAt.
+  it('reschedules with updatedAt set to now, not to nextRetryAt', async () => {
+    const mockOcpiGraphqlClient = {
+      request: jest.fn().mockResolvedValue({
+        update_GireveBroadcastRetryQueues: { affected_rows: 1 },
+      }),
+    };
+    const outbox = new GireveBroadcastRetryOutbox(
+      mockOcpiGraphqlClient as any,
+      mockLogger as any,
+    );
+    const nextRetryAt = new Date(Date.now() + 600_000);
+
+    const before = Date.now();
+    await outbox.reschedule('row-1', 2, nextRetryAt, 'timeout');
+
+    const [mutation, variables] = mockOcpiGraphqlClient.request.mock.calls[0];
+    expect(mutation).toBe(RESCHEDULE_GIREVE_RETRY);
+    expect(String(mutation)).toMatch(/updatedAt: \$now/);
+    expect(variables.nextRetryAt).toBe(nextRetryAt);
+    expect(variables.now.getTime()).toBeGreaterThanOrEqual(before);
+    expect(variables.now.getTime()).toBeLessThanOrEqual(Date.now());
   });
 });

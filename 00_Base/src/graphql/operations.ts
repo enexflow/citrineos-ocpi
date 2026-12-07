@@ -1121,7 +1121,8 @@ export type SupersedePendingGireveRetryMutationVariables = Exact<{
   partnerTenantPartnerId: Scalars['Int']['input'];
   resourceType: Scalars['String']['input'];
   resourceId: Scalars['String']['input'];
-  sentAt: Scalars['timestamptz']['input'];
+  pushStartedAt: Scalars['timestamptz']['input'];
+  now: Scalars['timestamptz']['input'];
 }>;
 
 
@@ -1136,6 +1137,7 @@ export type RescheduleGireveRetryMutationVariables = Exact<{
   attemptCount: Scalars['Int']['input'];
   nextRetryAt: Scalars['timestamptz']['input'];
   lastError: Scalars['String']['input'];
+  now: Scalars['timestamptz']['input'];
 }>;
 
 
