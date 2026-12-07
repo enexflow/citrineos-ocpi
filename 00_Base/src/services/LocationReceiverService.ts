@@ -671,7 +671,8 @@ export class LocationReceiverService {
       UpsertEvseMutationVariables
     >(UPSERT_EVSE_MUTATION, {
       object: {
-        ocpiUid: evse.uid,
+        // Callers pass the uid that addresses the EVSE (URL, or the uid listed in the location)
+        ocpiUid: evseUid,
         evseId: evse.evse_id ?? '',
         stationId: stationId,
         physicalReference: evse.physical_reference?.toString() ?? null,
@@ -730,6 +731,20 @@ export class LocationReceiverService {
     );
     if (!tenantPartner.id) {
       throw new UnauthorizedException('Credentials not found for given token');
+    }
+
+    // The URL addresses the EVSE and the row is keyed on its uid. A body uid that differs
+    // would store the EVSE under an id the partner never uses: its GET/PATCH on the URL
+    // would then 404 while a stray EVSE stays published under the other uid.
+    if (evse.uid !== evseUid) {
+      this.logger.warn(
+        `Receiver PUT evse rejected: body uid ${evse.uid} does not match URL evse_uid ${evseUid}`,
+        { countryCode, partyId, locationId, partnerId: tenantPartner.id },
+      );
+      return buildOcpiErrorResponse(
+        OcpiResponseStatusCode.ClientInvalidOrMissingParameters,
+        `EVSE uid in the body (${evse.uid}) does not match evse_uid in the URL (${evseUid})`,
+      ) as LocationResponse;
     }
 
     const roamingPartner = getRoamingPartner(
