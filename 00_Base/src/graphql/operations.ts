@@ -423,6 +423,36 @@ export type FindSentCdrByTransactionQueryResult = {
   }>
 };
 
+export type FindEndedRoamingTransactionsQueryVariables = Exact<{
+  from: Scalars['timestamptz']['input'];
+  to: Scalars['timestamptz']['input'];
+  limit: Scalars['Int']['input'];
+  offset: Scalars['Int']['input'];
+}>;
+
+
+export type FindEndedRoamingTransactionsQueryResult = {
+  Transactions: Array<{
+    id: number,
+    endTime?: any | null,
+    authorization?: {
+      tenantPartnerId?: number | null
+    } | null
+  }>
+};
+
+export type FindCdrsByTransactionIdsQueryVariables = Exact<{
+  transactionIds: Array<Scalars['Int']['input']> | Scalars['Int']['input'];
+}>;
+
+
+export type FindCdrsByTransactionIdsQueryResult = {
+  Cdrs: Array<{
+    transactionId?: number | null,
+    toTenantPartnerId?: number | null
+  }>
+};
+
 export type UpdateCdrSentStatusMutationVariables = Exact<{
   id: Scalars['Int']['input'];
   successfullySentAt?: InputMaybe<Scalars['timestamptz']['input']>;
