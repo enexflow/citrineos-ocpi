@@ -9,6 +9,7 @@ import type {
   IRequestQueryParams,
 } from 'typed-rest-client/Interfaces.js';
 import { VersionNumber } from '../model/VersionNumber.js';
+import { OcpiResponseStatusCode } from '../model/OcpiResponse.js';
 import { UnsuccessfulRequestException } from '../exception/UnsuccessfulRequestException.js';
 import type { PartnerProfile } from '@zetra/citrineos-base';
 import { HttpHeader, HttpMethod } from '@zetra/citrineos-base';
@@ -464,9 +465,29 @@ export abstract class BaseClientApi {
         );
         responses.push(response);
 
+        // An HTTP 2xx can carry an OCPI error status_code: the partner is up but rejected the
+        // body. It is not retried (the same body would be rejected again), only logged.
+        const ocpiStatus = response as
+          | { status_code?: unknown; status_message?: unknown }
+          | undefined;
+        if (
+          typeof ocpiStatus?.status_code === 'number' &&
+          ocpiStatus.status_code !== OcpiResponseStatusCode.GenericSuccessCode
+        ) {
+          this.logger.warn(
+            `Partner ${partner.countryCode}/${partner.partyId} rejected ${HttpMethodForPartner} ${moduleId} with OCPI status_code ${ocpiStatus.status_code} (not retried)`,
+            {
+              path,
+              status_code: ocpiStatus.status_code,
+              status_message: ocpiStatus.status_message,
+            },
+          );
+        }
+
         // Best-effort: a pending retry of this resource holds an older payload; replaying it
-        // after this push would overwrite the newer state at Gireve. PATCH is partial, so it
-        // does not replace a pending full object.
+        // after this push would overwrite the newer state at Gireve. Any 2xx counts: Gireve
+        // answered, and if it rejected this body an older one will not fare better. PATCH is
+        // partial, so it does not replace a pending full object.
         if (HttpMethodForPartner !== HttpMethod.Patch) {
           try {
             const retryKey = this.gireveRetryKey(partner, moduleId, body, path);

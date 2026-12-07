@@ -171,7 +171,8 @@ export const MARK_GIREVE_RETRY_SENT = gql`
 
 // A live push of the same resource succeeded: the pending payload is older, so replaying it
 // would overwrite the newer state at the partner. Only pending rows: a processing row is being
-// replayed by the worker right now and is settled by markSent/reschedule.
+// replayed by the worker right now and is settled by markSent/reschedule. Not covered: that
+// in-flight replay can still reach the partner after the live push and overwrite it.
 export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
   mutation SupersedePendingGireveRetry(
     $moduleId: String!

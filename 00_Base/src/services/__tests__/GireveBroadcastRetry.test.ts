@@ -270,10 +270,12 @@ describe('Gireve broadcast retry mechanism', () => {
       httpMethod,
       partner = { countryCode: 'FR', partyId: '007' },
       supersedePending = jest.fn().mockResolvedValue(1),
+      partnerResponse = OCPI_SUCCESS,
     }: {
       httpMethod: string;
       partner?: { countryCode: string; partyId: string };
       supersedePending?: jest.Mock;
+      partnerResponse?: { status_code: number };
     }) => {
       const { BaseClientApi } = require('../../trigger/BaseClientApi');
       const upsertOnFailure = jest.fn().mockResolvedValue(undefined);
@@ -285,17 +287,18 @@ describe('Gireve broadcast retry mechanism', () => {
         }
 
         async request(): Promise<any> {
-          return OCPI_SUCCESS;
+          return partnerResponse;
         }
       }
 
       const api = new SucceedingClientApi() as any;
-      api.logger = {
+      const logger = {
         info: jest.fn(),
         debug: jest.fn(),
         warn: jest.fn(),
         error: jest.fn(),
       };
+      api.logger = logger;
       api.ocpiGraphqlClient = {
         request: jest.fn().mockResolvedValue({
           TenantPartners: [
@@ -331,7 +334,7 @@ describe('Gireve broadcast retry mechanism', () => {
         path: `/FR/ZET/${encodeURIComponent('FR*ZET*R004556')}`,
       } as any);
 
-      return { responses, supersedePending, upsertOnFailure };
+      return { responses, supersedePending, upsertOnFailure, logger };
     };
 
     it('retires the pending retry of the resource a Gireve push just updated', async () => {
@@ -348,6 +351,34 @@ describe('Gireve broadcast retry mechanism', () => {
         resourceId: 'FR*ZET*R004556',
       });
       expect(upsertOnFailure).not.toHaveBeenCalled();
+    });
+
+    // handleResponse only throws on a non-2xx status: an OCPI error comes back as a response.
+    // Gireve is up and rejected the body: an older copy will not fare better, so no retry.
+    it('treats HTTP 200 with an OCPI error as answered: logs it, does not retry', async () => {
+      const { HttpMethod } = require('@zetra/citrineos-base');
+
+      const { supersedePending, upsertOnFailure, logger } = await succeededPush(
+        {
+          httpMethod: HttpMethod.Put,
+          partnerResponse: { status_code: 2001 },
+        },
+      );
+
+      expect(upsertOnFailure).not.toHaveBeenCalled();
+      expect(supersedePending).toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.stringContaining('OCPI status_code 2001 (not retried)'),
+        expect.objectContaining({ status_code: 2001 }),
+      );
+    });
+
+    it('does not warn when the partner accepts the push', async () => {
+      const { HttpMethod } = require('@zetra/citrineos-base');
+
+      const { logger } = await succeededPush({ httpMethod: HttpMethod.Put });
+
+      expect(logger.warn).not.toHaveBeenCalled();
     });
 
     it('keeps the pending retry after a PATCH, which does not carry the whole object', async () => {
