@@ -9,6 +9,7 @@ import { ModuleId } from '../../model/ModuleId';
 import { OcpiConfigToken } from '../../config/ocpi.types';
 import {
   GIREVE_LAST_SUCCESS_TTL_MS,
+  GIREVE_LEGACY_FUTURE_MARGIN_MS,
   GireveBroadcastRetryOutbox,
 } from '../GireveBroadcastRetryOutbox';
 import {
@@ -271,12 +272,47 @@ describe('GireveBroadcastRetryOutbox', () => {
       resourceType: 'session',
       resourceId: 'FR*ZET*R004556',
       pushStartedAt,
+      legacyFutureCutoff: expect.any(Date),
       now: expect.any(Date),
     });
     // A processing row is being replayed right now: markSent/reschedule settle it.
     expect(String(mutation)).toMatch(/status: \{ _eq: "pending" \}/);
     // A row written after the push started holds a newer failed push (e.g. COMPLETED)
     expect(String(mutation)).toMatch(/updatedAt: \{ _lte: \$pushStartedAt \}/);
+  });
+
+  // Before this code, reschedule set updatedAt = nextRetryAt (up to 24 h ahead): such a row
+  // would never pass updatedAt <= pushStartedAt and would be replayed over a newer push.
+  it('also supersedes a legacy row whose updatedAt is more than a minute ahead', async () => {
+    const request = jest.fn().mockResolvedValue({
+      update_GireveBroadcastRetryQueues: { affected_rows: 1 },
+    });
+    const outbox = new GireveBroadcastRetryOutbox(
+      { request } as any,
+      mockLogger as any,
+    );
+
+    const before = Date.now();
+    await outbox.supersedePending(
+      {
+        partnerTenantPartnerId: 7,
+        moduleId: ModuleId.Sessions,
+        resourceType: 'session',
+        resourceId: 'FR*ZET*R004556',
+      },
+      new Date(),
+    );
+
+    const [mutation, variables] = request.mock.calls[0];
+    expect(String(mutation)).toMatch(
+      /updatedAt: \{ _gt: \$legacyFutureCutoff \}/,
+    );
+    expect(variables.legacyFutureCutoff.getTime()).toBeGreaterThanOrEqual(
+      before + GIREVE_LEGACY_FUTURE_MARGIN_MS,
+    );
+    expect(variables.legacyFutureCutoff.getTime()).toBeLessThanOrEqual(
+      Date.now() + GIREVE_LEGACY_FUTURE_MARGIN_MS,
+    );
   });
 
   // In an incident, a retired row must not look like a delivery.

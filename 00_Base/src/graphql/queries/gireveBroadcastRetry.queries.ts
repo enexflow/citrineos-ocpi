@@ -183,6 +183,9 @@ export const MARK_GIREVE_RETRY_SENT = gql`
 // a later row holds a newer failed push (e.g. COMPLETED) and must stay, even if this mutation
 // lands late. The row is marked "superseded", never "sent": it was not delivered, and sentAt
 // stays null (a refreshed row has its sentAt cleared).
+// Also rows with updatedAt after $legacyFutureCutoff (now + 60 s): before this code, reschedule
+// set updatedAt = nextRetryAt (up to 24 h ahead). No code writes a future updatedAt any more,
+// so such a row predates the deploy and holds an old payload. Can go once those rows are gone.
 export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
   mutation SupersedePendingGireveRetry(
     $moduleId: String!
@@ -190,6 +193,7 @@ export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
     $resourceType: String!
     $resourceId: String!
     $pushStartedAt: timestamptz!
+    $legacyFutureCutoff: timestamptz!
     $now: timestamptz!
   ) {
     update_GireveBroadcastRetryQueues(
@@ -199,7 +203,10 @@ export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
         resourceType: { _eq: $resourceType }
         resourceId: { _eq: $resourceId }
         status: { _eq: "pending" }
-        updatedAt: { _lte: $pushStartedAt }
+        _or: [
+          { updatedAt: { _lte: $pushStartedAt } }
+          { updatedAt: { _gt: $legacyFutureCutoff } }
+        ]
       }
       _set: {
         status: "superseded"

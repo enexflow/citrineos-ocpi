@@ -41,6 +41,12 @@ export type GireveRetryResourceType = 'session' | 'tariff' | 'cdr';
  */
 export const GIREVE_LAST_SUCCESS_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * A pending row whose updatedAt is further ahead than this was rescheduled by the code before
+ * the push-start guard (updatedAt = nextRetryAt): see SUPERSEDE_PENDING_GIREVE_RETRY.
+ */
+export const GIREVE_LEGACY_FUTURE_MARGIN_MS = 60 * 1000;
+
 export interface GireveRetryKey {
   partnerTenantPartnerId: number;
   moduleId: ModuleId;
@@ -257,6 +263,9 @@ export class GireveBroadcastRetryOutbox {
       resourceType: key.resourceType,
       resourceId: key.resourceId,
       pushStartedAt,
+      legacyFutureCutoff: new Date(
+        now.getTime() + GIREVE_LEGACY_FUTURE_MARGIN_MS,
+      ),
       now,
     });
 

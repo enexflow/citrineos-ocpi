@@ -1122,6 +1122,7 @@ export type SupersedePendingGireveRetryMutationVariables = Exact<{
   resourceType: Scalars['String']['input'];
   resourceId: Scalars['String']['input'];
   pushStartedAt: Scalars['timestamptz']['input'];
+  legacyFutureCutoff: Scalars['timestamptz']['input'];
   now: Scalars['timestamptz']['input'];
 }>;
 
