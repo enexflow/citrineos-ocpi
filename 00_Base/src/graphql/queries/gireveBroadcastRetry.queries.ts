@@ -169,12 +169,52 @@ export const MARK_GIREVE_RETRY_SENT = gql`
   }
 `;
 
+// A live push of the same resource succeeded: the pending payload is older, so replaying it
+// would overwrite the newer state at the partner. Only pending rows: a processing row is being
+// replayed by the worker right now and is settled by markSent/reschedule. Not covered: that
+// in-flight replay can still reach the partner after the live push and overwrite it.
+// Only rows last written before the live push started ($pushStartedAt): a row written after it
+// holds a newer failed push (e.g. COMPLETED) and must stay, even if this mutation lands late.
+// The row is marked "superseded", never "sent": it was not delivered, and sentAt stays null.
+export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
+  mutation SupersedePendingGireveRetry(
+    $moduleId: String!
+    $partnerTenantPartnerId: Int!
+    $resourceType: String!
+    $resourceId: String!
+    $pushStartedAt: timestamptz!
+    $now: timestamptz!
+  ) {
+    update_GireveBroadcastRetryQueues(
+      where: {
+        moduleId: { _eq: $moduleId }
+        partnerTenantPartnerId: { _eq: $partnerTenantPartnerId }
+        resourceType: { _eq: $resourceType }
+        resourceId: { _eq: $resourceId }
+        status: { _eq: "pending" }
+        updatedAt: { _lte: $pushStartedAt }
+      }
+      _set: {
+        status: "superseded"
+        lastError: "superseded by a newer live push"
+        lockedAt: null
+        updatedAt: $now
+      }
+    ) {
+      affected_rows
+    }
+  }
+`;
+
+// updatedAt is when the row was written, not nextRetryAt: SUPERSEDE_PENDING_GIREVE_RETRY
+// compares it with the start of a live push.
 export const RESCHEDULE_GIREVE_RETRY = gql`
   mutation RescheduleGireveRetry(
     $id: uuid!
     $attemptCount: Int!
     $nextRetryAt: timestamptz!
     $lastError: String!
+    $now: timestamptz!
   ) {
     update_GireveBroadcastRetryQueues(
       where: { id: { _eq: $id }, status: { _eq: "processing" } }
@@ -184,7 +224,7 @@ export const RESCHEDULE_GIREVE_RETRY = gql`
         nextRetryAt: $nextRetryAt
         lastError: $lastError
         lockedAt: null
-        updatedAt: $nextRetryAt
+        updatedAt: $now
       }
     ) {
       affected_rows

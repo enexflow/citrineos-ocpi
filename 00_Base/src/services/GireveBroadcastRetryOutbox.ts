@@ -20,15 +20,27 @@ import {
   MARK_GIREVE_RETRY_SENT,
   RELEASE_STALE_GIREVE_RETRY_LOCKS,
   RESCHEDULE_GIREVE_RETRY,
+  SUPERSEDE_PENDING_GIREVE_RETRY,
   UPDATE_GIREVE_RETRY_QUEUE,
 } from '../graphql/queries/gireveBroadcastRetry.queries.js';
+import type {
+  SupersedePendingGireveRetryMutationResult,
+  SupersedePendingGireveRetryMutationVariables,
+} from '../graphql/operations.js';
 import {
   computeGireveNextRetryAt,
   getGireveRetryBackoffOptions,
   type GireveRetryBackoffOptions,
 } from './gireveRetryBackoff.js';
 
-type GireveRetryResourceType = 'session' | 'tariff' | 'cdr';
+export type GireveRetryResourceType = 'session' | 'tariff' | 'cdr';
+
+export interface GireveRetryKey {
+  partnerTenantPartnerId: number;
+  moduleId: ModuleId;
+  resourceType: GireveRetryResourceType;
+  resourceId: string;
+}
 
 export interface UpsertGireveRetryInput {
   partnerTenantPartnerId: number;
@@ -153,7 +165,9 @@ export class GireveBroadcastRetryOutbox {
 
     const updateQuery = UPDATE_GIREVE_RETRY_QUEUE;
     const attemptCount =
-      existingRow.status === 'sent' ? 0 : (existingRow.attemptCount ?? 0);
+      existingRow.status === 'sent' || existingRow.status === 'superseded'
+        ? 0
+        : (existingRow.attemptCount ?? 0);
     const nextRetryAt = computeGireveNextRetryAt(
       attemptCount,
       this.backoffOptions,
@@ -182,6 +196,41 @@ export class GireveBroadcastRetryOutbox {
         nextRetryAt: nextRetryAt.toISOString(),
       },
     );
+  }
+
+  /**
+   * A live push of this resource just succeeded: retire its pending retry. The stored payload
+   * is older than what the partner now has, and replaying it would overwrite that (e.g. an
+   * ACTIVE session snapshot sent after the COMPLETED one). Only a row last written before
+   * pushStartedAt is retired: a later row holds a newer failed push. Returns the number of
+   * rows retired.
+   */
+  async supersedePending(
+    key: GireveRetryKey,
+    pushStartedAt: Date,
+  ): Promise<number> {
+    const now = new Date();
+    const res = await this.ocpiGraphqlClient.request<
+      SupersedePendingGireveRetryMutationResult,
+      SupersedePendingGireveRetryMutationVariables
+    >(SUPERSEDE_PENDING_GIREVE_RETRY, {
+      moduleId: key.moduleId,
+      partnerTenantPartnerId: key.partnerTenantPartnerId,
+      resourceType: key.resourceType,
+      resourceId: key.resourceId,
+      pushStartedAt,
+      now,
+    });
+
+    const superseded =
+      res.update_GireveBroadcastRetryQueues?.affected_rows ?? 0;
+    if (superseded > 0) {
+      this.logger.info(
+        'Gireve retry outbox: superseded pending retry by a newer push',
+        { ...key, superseded },
+      );
+    }
+    return superseded;
   }
 
   /**
@@ -256,12 +305,14 @@ export class GireveBroadcastRetryOutbox {
         attemptCount: number;
         nextRetryAt: Date;
         lastError: string;
+        now: Date;
       }
     >(mutation, {
       id,
       attemptCount,
       nextRetryAt,
       lastError,
+      now: new Date(),
     });
 
     if ((res.update_GireveBroadcastRetryQueues?.affected_rows ?? 0) === 0) {

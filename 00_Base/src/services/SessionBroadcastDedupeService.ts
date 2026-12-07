@@ -16,6 +16,9 @@ export class SessionBroadcastDedupeService {
   private readonly sentUntil = new Map<string, Date>();
   // updatedAt of the newest transaction snapshot sent to each partner, keyed like sentUntil
   private readonly sentSnapshotAt = new Map<string, number>();
+  // sessionId:partnerId pairs whose partner acknowledged an ACTIVE session: a failed ACTIVE
+  // update after that is not retried by the Gireve outbox (only the initial one is)
+  private readonly activeDelivered = new Set<string>();
   // Tail of the broadcasts queued per sessionId:partnerId
   private readonly queues = new Map<string, Promise<unknown>>();
 
@@ -139,6 +142,15 @@ export class SessionBroadcastDedupeService {
     this.sentUntil.delete(`${sessionId}:${partnerId}`);
   }
 
+  /** True once the partner acknowledged an update of the session with status ACTIVE. */
+  hasActiveDelivered(sessionId: string, partnerId: number): boolean {
+    return this.activeDelivered.has(`${sessionId}:${partnerId}`);
+  }
+
+  markActiveDelivered(sessionId: string, partnerId: number): void {
+    this.activeDelivered.add(`${sessionId}:${partnerId}`);
+  }
+
   /**
    * Moves the cursor forward only, so a late, older update cannot make periods resend. Also
    * records the updatedAt of the transaction snapshot that was sent.
@@ -201,6 +213,11 @@ export class SessionBroadcastDedupeService {
     for (const k of this.sentUntil.keys()) {
       if (ofTransaction(k)) {
         this.sentUntil.delete(k);
+      }
+    }
+    for (const k of this.activeDelivered) {
+      if (ofTransaction(k)) {
+        this.activeDelivered.delete(k);
       }
     }
     for (const k of this.lastFingerprint.keys()) {

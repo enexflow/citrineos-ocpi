@@ -57,6 +57,8 @@ describe('SessionBroadcaster', () => {
     advanceSentUntil: jest.Mock;
     isOlderThanSent: jest.Mock;
     forgetSentUntil: jest.Mock;
+    hasActiveDelivered: jest.Mock;
+    markActiveDelivered: jest.Mock;
   };
   const SENT_UNTIL = new Date('2026-10-29T10:15:00.000Z');
   const PERIODS_END = new Date('2026-10-29T10:30:00.000Z');
@@ -104,6 +106,8 @@ describe('SessionBroadcaster', () => {
       advanceSentUntil: jest.fn(),
       isOlderThanSent: jest.fn().mockReturnValue(false),
       forgetSentUntil: jest.fn(),
+      hasActiveDelivered: jest.fn().mockReturnValue(false),
+      markActiveDelivered: jest.fn(),
     };
 
     broadcaster = new SessionBroadcaster(
@@ -399,6 +403,59 @@ describe('SessionBroadcaster', () => {
         mockSessionMapper.mapIncrementalSessionPatch,
       ).not.toHaveBeenCalled();
       expect(mockSessionMapper.mapTransactionToSession).not.toHaveBeenCalled();
+    });
+  });
+
+  // Gireve: retry only the initial session update (first ACTIVE) and the final one (COMPLETED)
+  describe('Gireve retry of a failed session update', () => {
+    const gireveRetryOfPush = async (status: string) => {
+      (isGirevePartner as jest.Mock).mockReturnValueOnce(true);
+      mockSessionMapper.mapTransactionToSession.mockResolvedValueOnce({
+        id: SESSION_ID,
+        status,
+      });
+      await broadcaster.broadcastPatchSession(tenant, transactionDto, 42);
+      return mockSessionsClientApi.broadcastToClients.mock.calls[0][0]
+        .gireveRetry;
+    };
+
+    it('retries the final COMPLETED update', async () => {
+      mockDedupeService.hasActiveDelivered.mockReturnValue(true);
+
+      expect(await gireveRetryOfPush('COMPLETED')).toBe(true);
+    });
+
+    it('retries an ACTIVE update until an ACTIVE one got through', async () => {
+      expect(await gireveRetryOfPush('ACTIVE')).toBe(true);
+    });
+
+    it('does not retry an ACTIVE update once an ACTIVE one got through', async () => {
+      mockDedupeService.hasActiveDelivered.mockReturnValue(true);
+
+      expect(await gireveRetryOfPush('ACTIVE')).toBe(false);
+    });
+
+    it('never retries a PENDING update', async () => {
+      expect(await gireveRetryOfPush('PENDING')).toBe(false);
+    });
+
+    it('records the ACTIVE update once the partner acknowledged it', async () => {
+      await gireveRetryOfPush('ACTIVE');
+
+      expect(mockDedupeService.markActiveDelivered).toHaveBeenCalledWith(
+        SESSION_ID,
+        42,
+      );
+    });
+
+    it('does not record an ACTIVE update the partner did not acknowledge', async () => {
+      mockSessionsClientApi.broadcastToClients.mockResolvedValueOnce([
+        { status_code: 2003 },
+      ]);
+
+      await gireveRetryOfPush('ACTIVE');
+
+      expect(mockDedupeService.markActiveDelivered).not.toHaveBeenCalled();
     });
   });
 

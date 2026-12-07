@@ -18,6 +18,7 @@ import {
   OcpiEmptyResponseSchema,
 } from '../model/OcpiEmptyResponse.js';
 import { OcpiResponseStatusCode } from '../model/OcpiResponse.js';
+import { SessionStatus } from '../model/SessionStatus.js';
 import type { BroadcastParams } from '../trigger/BaseClientApi.js';
 import { SessionBroadcastDedupeService } from '../services/SessionBroadcastDedupeService.js';
 import {
@@ -293,6 +294,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
         partnerFilter,
         ocpiToCountryCode,
         ocpiToPartyId,
+        gireveRetry: this.isGireveRetried(sessionId, partnerId, body),
       })) as unknown as OcpiEmptyResponse[];
       // broadcastToClients logs and swallows partner errors, and an HTTP 200 can still carry
       // an OCPI error status_code (e.g. 2003 on an unknown session). The filter keeps only the
@@ -313,11 +315,34 @@ export class SessionBroadcaster extends BaseBroadcaster {
         return 'failed';
       }
       this.dedupeService.markSent(sessionId, partnerId, method, body);
+      if (body.status === SessionStatus.ACTIVE) {
+        this.dedupeService.markActiveDelivered(sessionId, partnerId);
+      }
       return 'sent';
     } catch (e) {
       this.logger.error(`broadcast${method}Session failed for ${path}`, e);
       throw e;
     }
+  }
+
+  /**
+   * Gireve wants only two session updates retried when they fail: the initial one (first
+   * ACTIVE) and the final one (COMPLETED). The others are not needed: every later update is a
+   * full PUT that carries them. Until an ACTIVE got through, a failed ACTIVE is still the
+   * initial update, so it keeps refreshing the queued retry with the newest snapshot.
+   * The record is in memory: after a restart, one later ACTIVE can be retried as the initial
+   * one, and an initial ACTIVE delivered by the retry worker is not recorded.
+   */
+  private isGireveRetried(
+    sessionId: string,
+    partnerId: number,
+    body: Partial<Session>,
+  ): boolean {
+    if (body.status === SessionStatus.COMPLETED) return true;
+    return (
+      body.status === SessionStatus.ACTIVE &&
+      !this.dedupeService.hasActiveDelivered(sessionId, partnerId)
+    );
   }
 
   clearSessionBroadcastDedupe(
