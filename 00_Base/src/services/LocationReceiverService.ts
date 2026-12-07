@@ -844,6 +844,24 @@ export class LocationReceiverService {
       throw new UnauthorizedException('Credentials not found for given token');
     }
 
+    // Same as the EVSE PUT: the row is keyed on the body id, so it must be the one in the URL
+    if (String(connector.id) !== connectorId) {
+      this.logger.warn(
+        `Receiver PUT connector rejected: body id ${connector.id} does not match URL connector_id ${connectorId}`,
+        {
+          countryCode,
+          partyId,
+          locationId,
+          evseUid,
+          partnerId: tenantPartner.id,
+        },
+      );
+      return buildOcpiErrorResponse(
+        OcpiResponseStatusCode.ClientInvalidOrMissingParameters,
+        `Connector id in the body (${connector.id}) does not match connector_id in the URL (${connectorId})`,
+      ) as LocationResponse;
+    }
+
     const roamingPartner = getRoamingPartner(
       tenantPartner,
       countryCode,
