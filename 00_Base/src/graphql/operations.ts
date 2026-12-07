@@ -1122,6 +1122,7 @@ export type SupersedePendingGireveRetryMutationVariables = Exact<{
   resourceType: Scalars['String']['input'];
   resourceId: Scalars['String']['input'];
   pushStartedAt: Scalars['timestamptz']['input'];
+  legacyFutureCutoff: Scalars['timestamptz']['input'];
   now: Scalars['timestamptz']['input'];
 }>;
 
@@ -1137,7 +1138,6 @@ export type RescheduleGireveRetryMutationVariables = Exact<{
   attemptCount: Scalars['Int']['input'];
   nextRetryAt: Scalars['timestamptz']['input'];
   lastError: Scalars['String']['input'];
-  now: Scalars['timestamptz']['input'];
 }>;
 
 

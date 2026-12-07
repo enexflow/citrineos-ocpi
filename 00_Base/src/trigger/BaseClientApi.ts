@@ -558,6 +558,7 @@ export abstract class BaseClientApi {
               ocpiPath: path,
               payload: body ?? {},
               lastError: errorToString(e),
+              pushStartedAt,
             });
           } else if (retryKey === null) {
             this.logger.warn(

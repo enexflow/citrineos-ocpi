@@ -92,9 +92,11 @@ describe('Gireve broadcast retry mechanism', () => {
         }
 
         async request(): Promise<any> {
+          requestedAt = Date.now();
           throw new Error('non-2xx');
         }
       }
+      let requestedAt = 0;
 
       const api = new FailingClientApi() as any;
       api.logger = mockLogger;
@@ -120,8 +122,12 @@ describe('Gireve broadcast retry mechanism', () => {
           resourceType: 'session',
           resourceId: 'sess-001',
           ocpiPath: '/FR/ZET/sess-001',
+          pushStartedAt: expect.any(Date),
         }),
       );
+      // The row records when the failed push started, not when its failure came back
+      const { pushStartedAt } = mockOutbox.upsertOnFailure.mock.calls[0][0];
+      expect(pushStartedAt.getTime()).toBeLessThanOrEqual(requestedAt);
     });
   });
 

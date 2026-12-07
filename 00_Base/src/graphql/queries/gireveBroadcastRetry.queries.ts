@@ -4,6 +4,10 @@
 
 import { gql } from 'graphql-request';
 
+// updatedAt of a pending row is when the push that produced its payload started (insert and
+// refresh), so SUPERSEDE_PENDING_GIREVE_RETRY can compare push start times. The worker does
+// not change it when it reschedules (the payload is unchanged); the claim function sets it to
+// the claim time, which is still before any live push that starts after the claim.
 export const FIND_GIREVE_RETRY_QUEUE = gql`
   query FindGireveRetryQueue(
     $moduleId: String!
@@ -41,6 +45,7 @@ export const INSERT_GIREVE_RETRY_QUEUE = gql`
     $ocpiPath: String
     $payload: jsonb!
     $now: timestamptz!
+    $pushStartedAt: timestamptz!
     $nextRetryAt: timestamptz!
     $lastError: String!
   ) {
@@ -62,7 +67,7 @@ export const INSERT_GIREVE_RETRY_QUEUE = gql`
         nextRetryAt: $nextRetryAt
         lastError: $lastError
         createdAt: $now
-        updatedAt: $now
+        updatedAt: $pushStartedAt
       }
     ) {
       id
@@ -89,6 +94,7 @@ export const UPDATE_GIREVE_RETRY_QUEUE = gql`
         nextRetryAt: $nextRetryAt
         lastError: $lastError
         status: "pending"
+        sentAt: null
         updatedAt: $updatedAt
       }
     ) {
@@ -173,9 +179,13 @@ export const MARK_GIREVE_RETRY_SENT = gql`
 // would overwrite the newer state at the partner. Only pending rows: a processing row is being
 // replayed by the worker right now and is settled by markSent/reschedule. Not covered: that
 // in-flight replay can still reach the partner after the live push and overwrite it.
-// Only rows last written before the live push started ($pushStartedAt): a row written after it
-// holds a newer failed push (e.g. COMPLETED) and must stay, even if this mutation lands late.
-// The row is marked "superseded", never "sent": it was not delivered, and sentAt stays null.
+// Only rows whose payload comes from a push that started before this one ($pushStartedAt):
+// a later row holds a newer failed push (e.g. COMPLETED) and must stay, even if this mutation
+// lands late. The row is marked "superseded", never "sent": it was not delivered, and sentAt
+// stays null (a refreshed row has its sentAt cleared).
+// Also rows with updatedAt after $legacyFutureCutoff (now + 60 s): before this code, reschedule
+// set updatedAt = nextRetryAt (up to 24 h ahead). No code writes a future updatedAt any more,
+// so such a row predates the deploy and holds an old payload. Can go once those rows are gone.
 export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
   mutation SupersedePendingGireveRetry(
     $moduleId: String!
@@ -183,6 +193,7 @@ export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
     $resourceType: String!
     $resourceId: String!
     $pushStartedAt: timestamptz!
+    $legacyFutureCutoff: timestamptz!
     $now: timestamptz!
   ) {
     update_GireveBroadcastRetryQueues(
@@ -192,7 +203,10 @@ export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
         resourceType: { _eq: $resourceType }
         resourceId: { _eq: $resourceId }
         status: { _eq: "pending" }
-        updatedAt: { _lte: $pushStartedAt }
+        _or: [
+          { updatedAt: { _lte: $pushStartedAt } }
+          { updatedAt: { _gt: $legacyFutureCutoff } }
+        ]
       }
       _set: {
         status: "superseded"
@@ -206,7 +220,7 @@ export const SUPERSEDE_PENDING_GIREVE_RETRY = gql`
   }
 `;
 
-// updatedAt is when the row was written, not nextRetryAt: SUPERSEDE_PENDING_GIREVE_RETRY
+// updatedAt is left as is: the payload does not change, and SUPERSEDE_PENDING_GIREVE_RETRY
 // compares it with the start of a live push.
 export const RESCHEDULE_GIREVE_RETRY = gql`
   mutation RescheduleGireveRetry(
@@ -214,7 +228,6 @@ export const RESCHEDULE_GIREVE_RETRY = gql`
     $attemptCount: Int!
     $nextRetryAt: timestamptz!
     $lastError: String!
-    $now: timestamptz!
   ) {
     update_GireveBroadcastRetryQueues(
       where: { id: { _eq: $id }, status: { _eq: "processing" } }
@@ -224,7 +237,6 @@ export const RESCHEDULE_GIREVE_RETRY = gql`
         nextRetryAt: $nextRetryAt
         lastError: $lastError
         lockedAt: null
-        updatedAt: $now
       }
     ) {
       affected_rows
