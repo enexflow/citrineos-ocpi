@@ -90,6 +90,14 @@ export { Role } from './model/Role.js';
 export { ImageCategory } from './model/ImageCategory.js';
 export { ImageType } from './model/ImageType.js';
 export { CountryCode } from './util/Util.js';
+export {
+  OcpiObjectIdType,
+  buildOcpiObjectId,
+  parseOcpiObjectId,
+  getOcpiSessionId,
+  getOcpiCdrId,
+} from './util/OcpiObjectId.js';
+export type { ParsedOcpiObjectId } from './util/OcpiObjectId.js';
 export { KoaServer } from './util/KoaServer.js';
 export { InterfaceRole } from './model/InterfaceRole.js';
 export { AlreadyRegisteredException } from './exception/AlreadyRegisteredException.js';
@@ -219,6 +227,8 @@ export type {
   PaginatedLocationResponse,
 } from './model/DTO/LocationDTO.js';
 export {
+  OWN_LOCATION_ID_FILTER,
+  OWN_LOCATION_OCPI_ID,
   LocationDTOSchema,
   LocationDTOSchemaName,
   LocationPatchSchema,
@@ -320,6 +330,7 @@ export { VersionNumberParam } from './util/decorators/VersionNumberParam.js';
 export { EnumParam } from './util/decorators/EnumParam.js';
 export { OcpiExceptionHandler } from './util/middleware/OcpiExceptionHandler.js';
 export { InvalidParamException } from './exception/InvalidParamException.js';
+export { InternalServerException } from './exception/InternalServerException.js';
 export { MissingParamException } from './exception/MissingParamException.js';
 export { UnknownTokenException } from './exception/UnknownTokenException.js';
 export { WrongClientAccessException } from './exception/WrongClientAccessException.js';
@@ -418,6 +429,7 @@ export {
 } from './model/DTO/tariffs/TariffDTO.js';
 export { BodyWithExample } from './util/decorators/BodyWithExample.js';
 export { CommandExecutor } from './util/CommandExecutor.js';
+export { ServiceReadiness } from './util/ServiceReadiness.js';
 export type { PutTariffRequest } from './model/DTO/tariffs/PutTariffRequest.js';
 export {
   PutTariffRequestSchema,
@@ -479,7 +491,12 @@ export class OcpiServer extends KoaServer {
     this.initContainer();
   }
 
-  public async initialize() {
+  /**
+   * @param options.deferEventHandlers - Do not start the modules' event handlers here; the
+   * caller starts them with {@link startEventProcessing}, e.g. once this instance is elected
+   * to process events.
+   */
+  public async initialize(options: { deferEventHandlers?: boolean } = {}) {
     for (const moduleListElement of this.moduleList) {
       const constructedModule = Container.get(moduleListElement) as OcpiModule &
         IDtoModule;
@@ -487,13 +504,31 @@ export class OcpiServer extends KoaServer {
         if (constructedModule.init) {
           await constructedModule.init();
         }
-        if (constructedModule.initHandlers) {
+        if (constructedModule.initHandlers && !options.deferEventHandlers) {
           await constructedModule.initHandlers();
         }
         this._modules.push(constructedModule);
       }
     }
     this.initKoaServer();
+  }
+
+  /** Starts consuming events in every module that handles them. */
+  public async startEventProcessing(): Promise<void> {
+    for (const module of this._modules as Partial<IDtoModule>[]) {
+      if (module.initHandlers) {
+        await module.initHandlers();
+      }
+    }
+  }
+
+  /** Stops consuming events in every module; {@link startEventProcessing} can resume. */
+  public async stopEventProcessing(): Promise<void> {
+    for (const module of this._modules as Partial<IDtoModule>[]) {
+      if (module.stopHandlers) {
+        await module.stopHandlers();
+      }
+    }
   }
 
   private initKoaServer() {

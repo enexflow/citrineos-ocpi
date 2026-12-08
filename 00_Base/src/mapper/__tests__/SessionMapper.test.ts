@@ -503,6 +503,28 @@ describe('SessionMapper.getChargingPeriods', () => {
   });
 });
 
+describe('SessionMapper partial session location_id', () => {
+  const mapper = new SessionMapper(
+    new Logger({ type: 'hidden' }),
+    {} as LocationsService,
+    {} as OcpiGraphqlClient,
+  );
+
+  it('sends the id the location is published under, not its row id', () => {
+    const session = (mapper as any).mapPartialTransactionWithContext(
+      {
+        id: 1001,
+        transactionId: 'TX-1',
+        locationId: 42,
+        tenant: { countryCode: 'FR', partyId: 'ZET' },
+      },
+      { id: 'FR*ZET*P000042' },
+    );
+
+    expect(session.location_id).toBe('FR*ZET*P000042');
+  });
+});
+
 describe('SessionMapper.mapIncrementalSessionPatch', () => {
   const mapper = new SessionMapper(
     new Logger({ type: 'hidden' }),
@@ -511,7 +533,9 @@ describe('SessionMapper.mapIncrementalSessionPatch', () => {
   );
   const transaction = (overrides: Record<string, unknown> = {}) =>
     ({
+      id: 9876,
       transactionId: 'TX-1',
+      tenant: { countryCode: 'FR', partyId: 'ZET' },
       isActive: true,
       startTime: '2026-10-29T10:00:00+00:00',
       updatedAt: '2026-10-29T10:30:00+00:00',
@@ -524,18 +548,32 @@ describe('SessionMapper.mapIncrementalSessionPatch', () => {
       ...overrides,
     }) as unknown as TransactionDto;
 
-  beforeEach(() => {
+  // Only the tariff is fetched: getTariffsForTransactions is protected, hence `as any`.
+  const mockTariff = (tariff: Record<string, unknown>) =>
     jest
-      .spyOn(mapper, 'getLocationsTokensAndTariffsMapsForTransactions')
-      .mockResolvedValue([
-        new Map(),
-        new Map(),
-        new Map([['TX-1', { ocpiTariffId: 'FRZETT003927' } as any]]),
-      ]);
+      .spyOn(mapper as any, 'getTariffsForTransactions')
+      // Keyed by the OCPI session id (getOcpiSessionId), not the OCPP transactionId.
+      .mockResolvedValue(new Map([['FR*ZET*R009876', tariff]]));
+
+  beforeEach(() => {
+    mockTariff({ ocpiTariffId: 'FRZETT003927' });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   // The partner already has the periods up to the 10:15 reading
   const SENT_UNTIL = new Date('2026-10-29T10:15:00.000Z');
+
+  it('identifies the session by its OCPI id, not the OCPP transactionId', async () => {
+    const patch = await mapper.mapIncrementalSessionPatch(
+      transaction(),
+      SENT_UNTIL,
+    );
+
+    expect(patch.id).toBe('FR*ZET*R009876');
+  });
 
   it('only sends the periods the partner does not have yet (PATCH appends)', async () => {
     const patch = await mapper.mapIncrementalSessionPatch(
@@ -630,23 +668,10 @@ describe('SessionMapper.mapIncrementalSessionPatch', () => {
   });
 
   it('computes total_cost from the rounded kwh it sends', async () => {
-    jest
-      .spyOn(mapper, 'getLocationsTokensAndTariffsMapsForTransactions')
-      .mockResolvedValue([
-        new Map(),
-        new Map(),
-        new Map([
-          [
-            'TX-1',
-            {
-              ocpiTariffId: 'FRZETT003927',
-              TariffElements: [
-                { priceComponents: [{ type: 'ENERGY', price: 0.5 }] },
-              ],
-            } as any,
-          ],
-        ]),
-      ]);
+    mockTariff({
+      ocpiTariffId: 'FRZETT003927',
+      TariffElements: [{ priceComponents: [{ type: 'ENERGY', price: 0.5 }] }],
+    });
 
     // 10.00996 kWh x 0.50 = 5.00498 -> 5.00, but the kwh sent is 10.01 -> 5.01
     const patch = await mapper.mapIncrementalSessionPatch(
@@ -656,6 +681,27 @@ describe('SessionMapper.mapIncrementalSessionPatch', () => {
 
     expect(patch.kwh).toBe(10.01);
     expect(patch.total_cost).toEqual({ excl_vat: 5.01 });
+  });
+
+  // The location is not needed for a PATCH: mapping it could fail on an unrelated connector.
+  it('does not map the location', async () => {
+    const getLocations = jest.spyOn(mapper, 'getLocationDTOsForTransactions');
+
+    await mapper.mapIncrementalSessionPatch(transaction(), SENT_UNTIL);
+
+    expect(getLocations).not.toHaveBeenCalled();
+  });
+
+  it('leaves tariff_id out, rather than sending "null", for a tariff with no OCPI id', async () => {
+    mockTariff({ ocpiTariffId: null });
+
+    const patch = await mapper.mapIncrementalSessionPatch(
+      transaction(),
+      SENT_UNTIL,
+    );
+
+    expect(patch.charging_periods).toHaveLength(1);
+    expect(patch.charging_periods![0].tariff_id).toBeUndefined();
   });
 
   it('serializes last_updated in UTC with "Z" (Hasura returns "+00:00")', async () => {
@@ -709,5 +755,32 @@ describe('SessionMapper.getChargingPeriodsEnd', () => {
         meterValues: [],
       } as unknown as TransactionDto),
     ).toEqual(new Date(0));
+  });
+});
+
+describe('SessionMapper.getTransactionStatus', () => {
+  const mapper = new SessionMapper(
+    new Logger({ type: 'hidden' }),
+    {} as LocationsService,
+    {} as OcpiGraphqlClient,
+  );
+  const statusOf = (transaction: Partial<TransactionDto>) =>
+    (mapper as any).getTransactionStatus(transaction);
+
+  it('is COMPLETED once the session ended, even with the EV still connected', () => {
+    expect(
+      statusOf({
+        chargingState: 'EVConnected' as any,
+        endTime: '2026-12-04T17:19:00.000Z',
+      }),
+    ).toBe('COMPLETED');
+  });
+
+  it('is PENDING while the EV is connected and the session has not ended', () => {
+    expect(statusOf({ chargingState: 'EVConnected' as any })).toBe('PENDING');
+  });
+
+  it('is ACTIVE while charging', () => {
+    expect(statusOf({ chargingState: 'Charging' as any })).toBe('ACTIVE');
   });
 });

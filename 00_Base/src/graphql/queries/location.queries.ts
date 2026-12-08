@@ -22,6 +22,7 @@ export const GET_OUR_LOCATIONS_QUERY = gql`
       where: $where
     ) {
       id
+      ocpiId
       name
       address
       city
@@ -116,6 +117,7 @@ export const GET_OUR_LOCATION_BY_ID_QUERY = gql`
   query GetOurLocationById($id: Int!) {
     Locations(where: { id: { _eq: $id } }) {
       id
+      ocpiId
       name
       address
       city
@@ -207,6 +209,7 @@ export const GET_OWN_LOCATION_QUERY = gql`
   query GetLocationByOcpiId($where: Locations_bool_exp!) {
     Locations(where: $where) {
       id
+      ocpiId
       name
       address
       city
@@ -277,12 +280,18 @@ export const GET_OWN_LOCATION_QUERY = gql`
             vendorErrorCode
             createdAt
             updatedAt
-            tariffs: ConnectorTariffs {
+            tariffs: ConnectorTariffs(
+              where: { tenantPartnerId: { _is_null: true } }
+            ) {
               id
               tariffOcpiId
               connectorOcpiId
               tariffId
               connectorId
+              Tariff {
+                id
+                ocpiTariffId
+              }
             }
           }
         }
@@ -318,7 +327,8 @@ export const GET_EVSE_BY_ID_QUERY = gql`
         locationId
         createdAt
         updatedAt
-        evses: Evses(where: { id: { _eq: $evseId } }) {
+        # $evseId is the EVSE number from the published uid {stationId}::{evseTypeId}
+        evses: Evses(where: { evseTypeId: { _eq: $evseId } }) {
           id
           stationId
           ocpiStatus
@@ -344,10 +354,10 @@ export const GET_CONNECTOR_BY_ID_QUERY = gql`
   ) {
     Locations(where: $locationWhere) {
       chargingPool: ChargingStations(where: { id: { _eq: $stationId } }) {
-        evses: Evses(where: { id: { _eq: $evseId } }) {
-          connectors: Connectors(
-            where: { connectorId: { _eq: $connectorId } }
-          ) {
+        # $evseId is the EVSE number from the published uid {stationId}::{evseTypeId},
+        # $connectorId the published Connector.id (the Connectors row id, see ConnectorMapper)
+        evses: Evses(where: { evseTypeId: { _eq: $evseId } }) {
+          connectors: Connectors(where: { id: { _eq: $connectorId } }) {
             id
             stationId
             evseId
