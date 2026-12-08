@@ -18,6 +18,7 @@ import {
   OcpiEmptyResponseSchema,
 } from '../model/OcpiEmptyResponse.js';
 import { OcpiResponseStatusCode } from '../model/OcpiResponse.js';
+import { SessionStatus } from '../model/SessionStatus.js';
 import type { BroadcastParams } from '../trigger/BaseClientApi.js';
 import { SessionBroadcastDedupeService } from '../services/SessionBroadcastDedupeService.js';
 import {
@@ -25,6 +26,7 @@ import {
   isGirevePartner,
   tokenOwnerPartnerFilter,
 } from '../util/helpers.js';
+import { getOcpiSessionId } from '../util/OcpiObjectId.js';
 
 @Service()
 export class SessionBroadcaster extends BaseBroadcaster {
@@ -46,34 +48,36 @@ export class SessionBroadcaster extends BaseBroadcaster {
       this.logger.debug('No token owner partner, skipping session broadcast');
       return;
     }
-    const txId = transactionDto.transactionId!;
-    const path = `/${tenant.countryCode}/${tenant.partyId}/${txId}`;
+    // Dedupe and queue key: the OCPI session id (built from Transactions.id). The OCPP
+    // transactionId is only unique per station.
+    const sessionId = getOcpiSessionId(transactionDto);
+    const path = `/${tenant.countryCode}/${tenant.partyId}/${sessionId}`;
     const { ocpiToCountryCode, ocpiToPartyId } = getOcpiToFromAuthorization(
       transactionDto.authorization,
     );
 
     const partnerId = tokenOwnerTenantPartnerId;
-    await this.dedupeService.runExclusive(txId, partnerId, async () => {
+    await this.dedupeService.runExclusive(sessionId, partnerId, async () => {
       // An update handled before this insert already PUT the whole session (resync, or Gireve)
       // from a fresher snapshot. This insert snapshot would replace the partner's charging
       // periods with older ones while the cursor stays ahead, leaving a gap.
       if (
-        this.dedupeService.getSentUntil(txId, partnerId) ||
+        this.dedupeService.getSentUntil(sessionId, partnerId) ||
         this.dedupeService.isOlderThanSent(
-          txId,
+          sessionId,
           partnerId,
           snapshotTime(transactionDto),
         )
       ) {
         this.logger.debug(
-          `Session ${txId} already sent to partner ${partnerId}, skipping the opening PUT`,
+          `Session ${sessionId} already sent to partner ${partnerId}, skipping the opening PUT`,
         );
         return;
       }
       const session =
         await this.sessionMapper.mapTransactionToSession(transactionDto);
       const result = await this.broadcastSessionDeduped(
-        txId,
+        sessionId,
         partnerId,
         tenant,
         session,
@@ -86,7 +90,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
       if (result === 'sent') {
         // The PUT carries every period: later PATCHes append from where it ends
         this.dedupeService.advanceSentUntil(
-          txId,
+          sessionId,
           partnerId,
           this.sessionMapper.getChargingPeriodsEnd(transactionDto),
           snapshotTime(transactionDto),
@@ -120,9 +124,9 @@ export class SessionBroadcaster extends BaseBroadcaster {
     //   path,
     //   tokenOwnerTenantPartnerId,
     // );
-    const txId = transactionDto.transactionId!;
+    const sessionId = getOcpiSessionId(transactionDto);
 
-    const path = `/${tenant.countryCode}/${tenant.partyId}/${transactionDto.transactionId}`;
+    const path = `/${tenant.countryCode}/${tenant.partyId}/${sessionId}`;
 
     const ownerId = tokenOwnerTenantPartnerId;
 
@@ -131,11 +135,11 @@ export class SessionBroadcaster extends BaseBroadcaster {
     const owner = transactionDto.authorization?.tenantPartner;
     const tx = transactionDto as TransactionDto;
     const snapshotAt = snapshotTime(tx);
-    await this.dedupeService.runExclusive(txId, ownerId, async () => {
+    await this.dedupeService.runExclusive(sessionId, ownerId, async () => {
       // Out-of-order update: a newer snapshot was already sent (possibly the Ended one)
-      if (this.dedupeService.isOlderThanSent(txId, ownerId, snapshotAt)) {
+      if (this.dedupeService.isOlderThanSent(sessionId, ownerId, snapshotAt)) {
         this.logger.debug(
-          `Skipping session ${txId} update for partner ${ownerId}: a newer snapshot was already sent`,
+          `Skipping session ${sessionId} update for partner ${ownerId}: a newer snapshot was already sent`,
         );
         return;
       }
@@ -143,7 +147,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
         const putBody = await this.sessionMapper.mapTransactionToSession(tx);
         if (
           (await this.broadcastSessionDeduped(
-            txId,
+            sessionId,
             ownerId,
             tenant,
             putBody,
@@ -156,7 +160,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
         ) {
           // Marks the session as sent, so a late opening PUT does not overwrite this fresher one
           this.dedupeService.advanceSentUntil(
-            txId,
+            sessionId,
             ownerId,
             this.sessionMapper.getChargingPeriodsEnd(tx),
             snapshotAt,
@@ -167,17 +171,17 @@ export class SessionBroadcaster extends BaseBroadcaster {
       const standardPartner: BroadcastParams<
         typeof OcpiEmptyResponseSchema
       >['partnerFilter'] = (p) => p.id === ownerId && !isGirevePartner(p);
-      const sentUntil = this.dedupeService.getSentUntil(txId, ownerId);
+      const sentUntil = this.dedupeService.getSentUntil(sessionId, ownerId);
       if (!sentUntil) {
         // Unknown cursor (restart, initial PUT failed): a PATCH could only guess which periods
         // the partner has, so PUT the whole session, which replaces its charging_periods
         this.logger.info(
-          `No charging period cursor for session ${txId} and partner ${ownerId}, resyncing with a PUT`,
+          `No charging period cursor for session ${sessionId} and partner ${ownerId}, resyncing with a PUT`,
         );
         const putBody = await this.sessionMapper.mapTransactionToSession(tx);
         if (
           (await this.broadcastSessionDeduped(
-            txId,
+            sessionId,
             ownerId,
             tenant,
             putBody,
@@ -189,7 +193,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
           )) === 'sent'
         ) {
           this.dedupeService.advanceSentUntil(
-            txId,
+            sessionId,
             ownerId,
             this.sessionMapper.getChargingPeriodsEnd(tx),
             snapshotAt,
@@ -202,7 +206,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
         sentUntil,
       );
       const result = await this.broadcastSessionDeduped(
-        txId,
+        sessionId,
         ownerId,
         tenant,
         patchBody,
@@ -214,7 +218,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
       );
       if (result === 'sent') {
         this.dedupeService.advanceSentUntil(
-          txId,
+          sessionId,
           ownerId,
           this.sessionMapper.getChargingPeriodsEnd(tx),
           snapshotAt,
@@ -223,7 +227,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
         // The partner may lack the session (OCPI error such as 2003) or may have applied the
         // PATCH despite the error (timeout). A PATCH cannot fix either, so forget the cursor:
         // the next update PUTs the whole session, which replaces its periods (OCPI 4.1.4.3).
-        this.dedupeService.forgetSentUntil(txId, ownerId);
+        this.dedupeService.forgetSentUntil(sessionId, ownerId);
       }
     });
   }
@@ -259,7 +263,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
   }
 
   private async broadcastSessionDeduped(
-    transactionId: string,
+    sessionId: string,
     partnerId: number,
     tenant: TenantDto,
     body: Partial<Session>,
@@ -272,12 +276,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
     ocpiToPartyId?: string | null,
   ): Promise<'sent' | 'skipped' | 'failed'> {
     if (
-      !this.dedupeService.shouldBroadcast(
-        transactionId,
-        partnerId,
-        method,
-        body,
-      )
+      !this.dedupeService.shouldBroadcast(sessionId, partnerId, method, body)
     ) {
       return 'skipped';
     }
@@ -295,6 +294,7 @@ export class SessionBroadcaster extends BaseBroadcaster {
         partnerFilter,
         ocpiToCountryCode,
         ocpiToPartyId,
+        gireveRetry: this.isGireveRetried(sessionId, partnerId, body),
       })) as unknown as OcpiEmptyResponse[];
       // broadcastToClients logs and swallows partner errors, and an HTTP 200 can still carry
       // an OCPI error status_code (e.g. 2003 on an unknown session). The filter keeps only the
@@ -314,7 +314,10 @@ export class SessionBroadcaster extends BaseBroadcaster {
         );
         return 'failed';
       }
-      this.dedupeService.markSent(transactionId, partnerId, method, body);
+      this.dedupeService.markSent(sessionId, partnerId, method, body);
+      if (body.status === SessionStatus.ACTIVE) {
+        this.dedupeService.markActiveDelivered(sessionId, partnerId);
+      }
       return 'sent';
     } catch (e) {
       this.logger.error(`broadcast${method}Session failed for ${path}`, e);
@@ -322,8 +325,30 @@ export class SessionBroadcaster extends BaseBroadcaster {
     }
   }
 
-  clearSessionBroadcastDedupe(transactionId: string): void {
-    this.dedupeService.clear(transactionId);
+  /**
+   * Gireve wants only two session updates retried when they fail: the initial one (first
+   * ACTIVE) and the final one (COMPLETED). The others are not needed: every later update is a
+   * full PUT that carries them. Until an ACTIVE got through, a failed ACTIVE is still the
+   * initial update, so it keeps refreshing the queued retry with the newest snapshot.
+   * The record is in memory: after a restart, one later ACTIVE can be retried as the initial
+   * one, and an initial ACTIVE delivered by the retry worker is not recorded.
+   */
+  private isGireveRetried(
+    sessionId: string,
+    partnerId: number,
+    body: Partial<Session>,
+  ): boolean {
+    if (body.status === SessionStatus.COMPLETED) return true;
+    return (
+      body.status === SessionStatus.ACTIVE &&
+      !this.dedupeService.hasActiveDelivered(sessionId, partnerId)
+    );
+  }
+
+  clearSessionBroadcastDedupe(
+    transaction: Parameters<typeof getOcpiSessionId>[0],
+  ): void {
+    this.dedupeService.clear(getOcpiSessionId(transaction));
   }
 }
 

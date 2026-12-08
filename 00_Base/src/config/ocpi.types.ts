@@ -22,6 +22,46 @@ export const oidcConfigSchema = z
   })
   .optional();
 
+/**
+ * Event processing (pg NOTIFY -> RabbitMQ -> module handlers) runs on a single instance at a
+ * time: the instance holding a Postgres advisory lock. Other instances serve HTTP only and
+ * take over when the lock is released.
+ */
+export const eventsConfigSchema = z
+  .object({
+    leaderElection: z
+      .object({
+        /** false: every instance processes events (only safe with a single instance). */
+        enabled: z.boolean().default(true).optional(),
+        /** Hashed with Postgres hashtext() into the advisory lock key. */
+        lockKey: z.string().min(1).default('citrineos-ocpi:events').optional(),
+        /** How often a standby instance tries to take the lock. */
+        retryIntervalSeconds: z.number().int().positive().default(3).optional(),
+      })
+      .optional(),
+    /**
+     * Catch-up for transaction ends whose event was lost (e.g. during a failover): on the event
+     * leader, periodically sends the final session update and the CDR of roaming transactions
+     * that ended without a CDR row.
+     */
+    catchUp: z
+      .object({
+        enabled: z.boolean().default(true).optional(),
+        /** Time between the end of a run and the start of the next one. */
+        intervalSeconds: z.number().int().positive().default(600).optional(),
+        /** Oldest transaction end looked at. */
+        lookbackSeconds: z.number().int().positive().default(86_400).optional(),
+        /** Younger transaction ends are left to the live event handler. */
+        minAgeSeconds: z.number().int().positive().default(300).optional(),
+        /** ISO date: transactions that ended before it are never caught up. */
+        notBefore: z.string().datetime({ offset: true }).optional(),
+        /** Page size when listing the ended transactions of the window. */
+        batchSize: z.number().int().positive().default(200).optional(),
+      })
+      .optional(),
+  })
+  .optional();
+
 export const ocpiConfigInputSchema = z.object({
   env: z.enum(['development', 'production']),
 
@@ -239,6 +279,8 @@ export const ocpiConfigInputSchema = z.object({
         .optional(),
     })
     .optional(),
+
+  events: eventsConfigSchema,
 });
 
 export type OcpiConfigInput = z.infer<typeof ocpiConfigInputSchema>;
@@ -442,9 +484,12 @@ export const ocpiConfigSchema = z.object({
         .optional(),
     })
     .optional(),
+
+  events: eventsConfigSchema,
 });
 
 export type OIDCConfig = z.infer<typeof oidcConfigSchema>;
+export type EventsConfig = z.infer<typeof eventsConfigSchema>;
 export type OcpiConfig = z.infer<typeof ocpiConfigSchema>;
 export const OcpiConfigToken = new Token<OcpiConfig>('ocpi.config');
 export const AjvToken = new Token<Ajv>('ajv');

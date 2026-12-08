@@ -75,10 +75,11 @@ import {
 } from '@citrineos/ocpi-base';
 import { Service } from 'typedi';
 import { HttpStatus, type TenantPartnerDto } from '@zetra/citrineos-base';
-
-const RCV = '/:country_code/:party_id/:location_id';
-const RCV_EVSE = `${RCV}/:evse_uid`;
-const RCV_CONN = `${RCV_EVSE}/:connector_id`;
+import {
+  CONNECTOR_RECEIVER_ROUTE as RCV_CONN,
+  EVSE_RECEIVER_ROUTE as RCV_EVSE,
+  LOCATION_RECEIVER_ROUTE as RCV,
+} from './locationRoutes.js';
 
 const MOCK_PAGINATED_LOCATION = await generateMockOcpiPaginatedResponse(
   PaginatedLocationResponseSchema,
@@ -407,7 +408,7 @@ export class LocationsModuleApi
   })
   async getLocationById(
     @VersionNumberParam() version: VersionNumber,
-    @Param('location_id') locationId: number,
+    @Param('location_id') locationId: string,
     @FunctionalEndpointParams() ocpiHeaders: OcpiHeaders,
   ): Promise<LocationResponse> {
     return this.locationsService.getLocationById(locationId, ocpiHeaders);
@@ -427,7 +428,7 @@ export class LocationsModuleApi
   })
   async getEvseById(
     @VersionNumberParam() version: VersionNumber,
-    @Param('location_id') locationId: number,
+    @Param('location_id') locationId: string,
     @Param('evse_uid') evseUid: string,
     @FunctionalEndpointParams() ocpiHeaders: OcpiHeaders,
   ): Promise<EvseResponse> {
@@ -456,7 +457,7 @@ export class LocationsModuleApi
   })
   async getConnectorById(
     @VersionNumberParam() version: VersionNumber,
-    @Param('location_id') locationId: number,
+    @Param('location_id') locationId: string,
     @Param('evse_uid') evseUid: string,
     @Param('connector_id') connectorId: string,
     @FunctionalEndpointParams() ocpiHeaders: OcpiHeaders,

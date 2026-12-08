@@ -65,7 +65,7 @@ async function collectLogs(container: StartedTestContainer): Promise<string> {
 
 /**
  * This repo's own migrations, replayed after citrineos-core's image has built the base
- * schema. They are the pg NOTIFY triggers the broadcasters depend on (14 of the 21 files),
+ * schema. They are the pg NOTIFY triggers the broadcasters depend on,
  * and they live HERE, not in citrineos-core — so the core image never creates them.
  *
  * Read from the working tree on purpose: a PR that edits a trigger must be tested by that

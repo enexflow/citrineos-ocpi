@@ -62,9 +62,11 @@ export const GET_TRANSACTIONS_QUERY = gql`
   }
 `;
 
-export const GET_TRANSACTION_BY_TRANSACTION_ID_QUERY = gql`
-  query GetTransactionByTransactionId($transactionId: String!) {
-    Transactions(where: { transactionId: { _eq: $transactionId } }) {
+// Session broadcast: the full transaction, by primary key. The OCPP transactionId is only
+// unique per station, so looking it up could load another station's row.
+export const GET_TRANSACTION_FOR_BROADCAST_QUERY = gql`
+  query GetTransactionForBroadcast($id: Int!) {
+    Transactions(where: { id: { _eq: $id } }) {
       tenant: Tenant {
         countryCode
         partyId
@@ -151,6 +153,73 @@ export const GET_TRANSACTION_BY_TRANSACTION_ID_QUERY = gql`
         timestamp
         sampledValue
       }
+    }
+  }
+`;
+
+// OCPI Session ids carry Transactions.id (see util/OcpiObjectId.ts): look the transaction
+// up by primary key, within the tenant the session id belongs to.
+export const GET_TRANSACTION_BY_ID_QUERY = gql`
+  query GetTransactionById($id: Int!, $tenantId: Int!) {
+    Transactions(where: { id: { _eq: $id }, tenantId: { _eq: $tenantId } }) {
+      id
+      transactionId
+      isActive
+      authorization: Authorization {
+        tenantPartner: TenantPartner {
+          id
+          countryCode
+          partyId
+        }
+        roamingPartner: RoamingPartner {
+          id
+          countryCode
+          partyId
+        }
+      }
+      chargingStation: ChargingStation {
+        id
+        isOnline
+        protocol
+      }
+    }
+  }
+`;
+
+// Transaction-end catch-up: roaming transactions (token owned by a partner) that ended in a
+// window, oldest first, one page at a time. Paired with FIND_CDRS_BY_TRANSACTION_IDS_QUERY to
+// find the ones that have no CDR row yet (Hasura has no Transactions -> Cdrs relationship).
+export const FIND_ENDED_ROAMING_TRANSACTIONS_QUERY = gql`
+  query FindEndedRoamingTransactions(
+    $from: timestamptz!
+    $to: timestamptz!
+    $limit: Int!
+    $offset: Int!
+  ) {
+    Transactions(
+      where: {
+        isActive: { _eq: false }
+        endTime: { _gte: $from, _lte: $to }
+        Authorization: { tenantPartnerId: { _is_null: false } }
+      }
+      order_by: [{ endTime: asc }, { id: asc }]
+      limit: $limit
+      offset: $offset
+    ) {
+      id
+      endTime
+      authorization: Authorization {
+        tenantPartnerId
+      }
+    }
+  }
+`;
+
+export const FIND_CDRS_BY_TRANSACTION_IDS_QUERY = gql`
+  query FindCdrsByTransactionIds($transactionIds: [Int!]!) {
+    Cdrs(where: { transactionId: { _in: $transactionIds } }) {
+      transactionId
+      toTenantPartnerId
     }
   }
 `;

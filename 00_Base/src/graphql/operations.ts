@@ -38,6 +38,7 @@ export type Authorizations_Set_Input = {
 };
 export type Locations_Bool_Exp = {
   id?: InputMaybe<Int_Comparison_Exp>;
+  ocpiId?: InputMaybe<String_Comparison_Exp>;
   _and?: InputMaybe<Array<Locations_Bool_Exp>>;
   _not?: InputMaybe<Locations_Bool_Exp>;
   disableOCPI?: InputMaybe<Boolean_Comparison_Exp>;
@@ -56,6 +57,7 @@ export type Tariffs_Bool_Exp = {
   updatedAt?: InputMaybe<Timestamptz_Comparison_Exp>;
   Tenant?: InputMaybe<Tenants_Bool_Exp>;
   tenantPartnerId?: InputMaybe<Int_Comparison_Exp>;
+  ocpiTariffId?: InputMaybe<String_Comparison_Exp>;
 };
 export type Sessions_Bool_Exp = {
   countryCode?: InputMaybe<String_Comparison_Exp>;
@@ -103,6 +105,7 @@ export type TenantPartners_Bool_Exp = {
 };
 export type String_Comparison_Exp = {
   _eq?: InputMaybe<Scalars['String']['input']>;
+  _is_null?: InputMaybe<Scalars['Boolean']['input']>;
 };
 export type Tariffs_Insert_Input = any;
 export type Sessions_Insert_Input = any;
@@ -420,6 +423,36 @@ export type FindSentCdrByTransactionQueryResult = {
   }>
 };
 
+export type FindEndedRoamingTransactionsQueryVariables = Exact<{
+  from: Scalars['timestamptz']['input'];
+  to: Scalars['timestamptz']['input'];
+  limit: Scalars['Int']['input'];
+  offset: Scalars['Int']['input'];
+}>;
+
+
+export type FindEndedRoamingTransactionsQueryResult = {
+  Transactions: Array<{
+    id: number,
+    endTime?: any | null,
+    authorization?: {
+      tenantPartnerId?: number | null
+    } | null
+  }>
+};
+
+export type FindCdrsByTransactionIdsQueryVariables = Exact<{
+  transactionIds: Array<Scalars['Int']['input']> | Scalars['Int']['input'];
+}>;
+
+
+export type FindCdrsByTransactionIdsQueryResult = {
+  Cdrs: Array<{
+    transactionId?: number | null,
+    toTenantPartnerId?: number | null
+  }>
+};
+
 export type UpdateCdrSentStatusMutationVariables = Exact<{
   id: Scalars['Int']['input'];
   successfullySentAt?: InputMaybe<Scalars['timestamptz']['input']>;
@@ -453,6 +486,10 @@ export type GetChargingStationByIdQueryResult = {
     meterType?: string | null,
     meterSerialNumber?: string | null,
     locationId: number,
+    location?: {
+      id: number,
+      ocpiId?: string | null
+    } | null,
     createdAt: any,
     updatedAt: any,
     evses: Array<{
@@ -746,11 +783,17 @@ export type GetOwnConnectorForTariffBroadcastQueryResult = {
     stationId: string,
     updatedAt: any,
     tariffs: Array<{
-      tariffOcpiId: string
+      tariffId: number,
+      Tariff: {
+        id: number,
+        ocpiTariffId?: string | null
+      }
     }>,
     ChargingStation: {
       locationId: number,
       Location: {
+        id: number,
+        ocpiId?: string | null,
         ownerTenantPartnerId?: number | null,
         disableOCPI?: boolean | null
       }
@@ -773,7 +816,11 @@ export type GetOwnConnectorForTariffBroadcastQueryResult = {
         status?: string | null,
         updatedAt: any,
         tariffs: Array<{
-          tariffOcpiId: string
+          tariffId: number,
+          Tariff: {
+            id: number,
+            ocpiTariffId?: string | null
+          }
         }>
       }>
     } | null
@@ -1099,6 +1146,23 @@ export type MarkGireveRetrySentMutationResult = {
   } | null
 };
 
+export type SupersedePendingGireveRetryMutationVariables = Exact<{
+  moduleId: Scalars['String']['input'];
+  partnerTenantPartnerId: Scalars['Int']['input'];
+  resourceType: Scalars['String']['input'];
+  resourceId: Scalars['String']['input'];
+  pushStartedAt: Scalars['timestamptz']['input'];
+  legacyFutureCutoff: Scalars['timestamptz']['input'];
+  now: Scalars['timestamptz']['input'];
+}>;
+
+
+export type SupersedePendingGireveRetryMutationResult = {
+  update_GireveBroadcastRetryQueues?: {
+    affected_rows: number
+  } | null
+};
+
 export type RescheduleGireveRetryMutationVariables = Exact<{
   id: Scalars['uuid']['input'];
   attemptCount: Scalars['Int']['input'];
@@ -1128,6 +1192,7 @@ export type GetOurLocationsQueryResult = {
   },
   Locations: Array<{
     id: number,
+    ocpiId?: string | null,
     name?: string | null,
     address?: string | null,
     city?: string | null,
@@ -1223,6 +1288,7 @@ export type GetOurLocationByIdQueryVariables = Exact<{
 export type GetOurLocationByIdQueryResult = {
   Locations: Array<{
     id: number,
+    ocpiId?: string | null,
     name?: string | null,
     address?: string | null,
     city?: string | null,
@@ -1315,6 +1381,7 @@ export type GetLocationByOcpiIdQueryVariables = Exact<{
 export type GetLocationByOcpiIdQueryResult = {
   Locations: Array<{
     id: number,
+    ocpiId?: string | null,
     name?: string | null,
     address?: string | null,
     city?: string | null,
@@ -1390,7 +1457,11 @@ export type GetLocationByOcpiIdQueryResult = {
             tariffOcpiId: string,
             connectorOcpiId: string,
             tariffId: number,
-            connectorId: number
+            connectorId: number,
+            Tariff: {
+              id: number,
+              ocpiTariffId?: string | null
+            }
           }>
         }>
       }>
@@ -3298,12 +3369,12 @@ export type GetTransactionsQueryResult = {
   }>
 };
 
-export type GetTransactionByTransactionIdQueryVariables = Exact<{
-  transactionId: Scalars['String']['input'];
+export type GetTransactionForBroadcastQueryVariables = Exact<{
+  id: Scalars['Int']['input'];
 }>;
 
 
-export type GetTransactionByTransactionIdQueryResult = {
+export type GetTransactionForBroadcastQueryResult = {
   Transactions: Array<{
     id: number,
     stationId?: string | null,
@@ -3391,5 +3462,36 @@ export type GetTransactionByTransactionIdQueryResult = {
       timestamp?: any | null,
       sampledValue?: any | null
     }>
+  }>
+};
+
+export type GetTransactionByIdQueryVariables = Exact<{
+  id: Scalars['Int']['input'];
+  tenantId: Scalars['Int']['input'];
+}>;
+
+
+export type GetTransactionByIdQueryResult = {
+  Transactions: Array<{
+    id: number,
+    transactionId?: string | null,
+    isActive?: boolean | null,
+    authorization?: {
+      tenantPartner?: {
+        id: number,
+        countryCode?: string | null,
+        partyId?: string | null
+      } | null,
+      roamingPartner?: {
+        id: number,
+        countryCode?: string | null,
+        partyId?: string | null
+      } | null
+    } | null,
+    chargingStation?: {
+      id: string,
+      isOnline?: boolean | null,
+      protocol?: string | null
+    } | null
   }>
 };

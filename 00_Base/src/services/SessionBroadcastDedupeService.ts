@@ -11,11 +11,15 @@ type DedupeKey = string;
 @Service()
 export class SessionBroadcastDedupeService {
   private readonly lastFingerprint = new Map<DedupeKey, string>();
-  // End of the last charging period each partner has, keyed by transactionId:partnerId
+  // End of the last charging period each partner has, keyed by sessionId:partnerId
+  // (sessionId = OCPI Session.id, built from Transactions.id)
   private readonly sentUntil = new Map<string, Date>();
   // updatedAt of the newest transaction snapshot sent to each partner, keyed like sentUntil
   private readonly sentSnapshotAt = new Map<string, number>();
-  // Tail of the broadcasts queued per transactionId:partnerId
+  // sessionId:partnerId pairs whose partner acknowledged an ACTIVE session: a failed ACTIVE
+  // update after that is not retried by the Gireve outbox (only the initial one is)
+  private readonly activeDelivered = new Set<string>();
+  // Tail of the broadcasts queued per sessionId:partnerId
   private readonly queues = new Map<string, Promise<unknown>>();
 
   /**
@@ -30,11 +34,11 @@ export class SessionBroadcastDedupeService {
   constructor(private readonly logger: Logger<ILogObj>) {}
 
   private key(
-    transactionId: string,
+    sessionId: string,
     partnerId: number,
     method: HttpMethod,
   ): DedupeKey {
-    return `${transactionId}:${partnerId}:${method}`;
+    return `${sessionId}:${partnerId}:${method}`;
   }
 
   fingerprint(body: Partial<Session>): string {
@@ -57,12 +61,12 @@ export class SessionBroadcastDedupeService {
   }
 
   shouldBroadcast(
-    transactionId: string,
+    sessionId: string,
     partnerId: number,
     method: HttpMethod,
     body: Partial<Session>,
   ): boolean {
-    const k = this.key(transactionId, partnerId, method);
+    const k = this.key(sessionId, partnerId, method);
     const fp = this.fingerprint(body);
 
     if (this.lastFingerprint.get(k) === fp) {
@@ -76,12 +80,12 @@ export class SessionBroadcastDedupeService {
   }
 
   markSent(
-    transactionId: string,
+    sessionId: string,
     partnerId: number,
     method: HttpMethod,
     body: Partial<Session>,
   ): void {
-    const k = this.key(transactionId, partnerId, method);
+    const k = this.key(sessionId, partnerId, method);
     this.lastFingerprint.set(k, this.fingerprint(body));
   }
 
@@ -92,11 +96,11 @@ export class SessionBroadcastDedupeService {
    * in flight) also keeps the last update of a session, such as the Ended one, from being dropped.
    */
   async runExclusive<T>(
-    transactionId: string,
+    sessionId: string,
     partnerId: number,
     task: () => Promise<T>,
   ): Promise<T> {
-    const k = `${transactionId}:${partnerId}`;
+    const k = `${sessionId}:${partnerId}`;
     const previous = this.queues.get(k);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const waitForPrevious = previous
@@ -129,13 +133,22 @@ export class SessionBroadcastDedupeService {
    * End of the last charging period sent to the partner, undefined when unknown (nothing sent
    * yet, or the process restarted): the caller then resyncs with a full PUT.
    */
-  getSentUntil(transactionId: string, partnerId: number): Date | undefined {
-    return this.sentUntil.get(`${transactionId}:${partnerId}`);
+  getSentUntil(sessionId: string, partnerId: number): Date | undefined {
+    return this.sentUntil.get(`${sessionId}:${partnerId}`);
   }
 
   /** Forgets the cursor, so the next update resyncs the partner with a full PUT. */
-  forgetSentUntil(transactionId: string, partnerId: number): void {
-    this.sentUntil.delete(`${transactionId}:${partnerId}`);
+  forgetSentUntil(sessionId: string, partnerId: number): void {
+    this.sentUntil.delete(`${sessionId}:${partnerId}`);
+  }
+
+  /** True once the partner acknowledged an update of the session with status ACTIVE. */
+  hasActiveDelivered(sessionId: string, partnerId: number): boolean {
+    return this.activeDelivered.has(`${sessionId}:${partnerId}`);
+  }
+
+  markActiveDelivered(sessionId: string, partnerId: number): void {
+    this.activeDelivered.add(`${sessionId}:${partnerId}`);
   }
 
   /**
@@ -143,12 +156,12 @@ export class SessionBroadcastDedupeService {
    * records the updatedAt of the transaction snapshot that was sent.
    */
   advanceSentUntil(
-    transactionId: string,
+    sessionId: string,
     partnerId: number,
     until: Date,
     snapshotAt?: Date,
   ): void {
-    const k = `${transactionId}:${partnerId}`;
+    const k = `${sessionId}:${partnerId}`;
     const current = this.sentUntil.get(k);
     if (!current || until.getTime() > current.getTime()) {
       this.sentUntil.set(k, until);
@@ -168,12 +181,12 @@ export class SessionBroadcastDedupeService {
    * status, kwh or end_date_time on the partner side.
    */
   isOlderThanSent(
-    transactionId: string,
+    sessionId: string,
     partnerId: number,
     snapshotAt?: Date,
   ): boolean {
     const time = snapshotAt?.getTime();
-    const sent = this.sentSnapshotAt.get(`${transactionId}:${partnerId}`);
+    const sent = this.sentSnapshotAt.get(`${sessionId}:${partnerId}`);
     return (
       time !== undefined &&
       !Number.isNaN(time) &&
@@ -187,8 +200,8 @@ export class SessionBroadcastDedupeService {
    * endedStateTtlMs: an update handled after the Ended one is then skipped as older, instead
    * of finding no cursor and PUTting a stale ACTIVE session.
    */
-  clear(transactionId: string): void {
-    const ofTransaction = (k: string) => k.startsWith(`${transactionId}:`);
+  clear(sessionId: string): void {
+    const ofTransaction = (k: string) => k.startsWith(`${sessionId}:`);
     const purge = setTimeout(() => {
       for (const k of this.sentSnapshotAt.keys()) {
         if (ofTransaction(k)) {
@@ -202,8 +215,13 @@ export class SessionBroadcastDedupeService {
         this.sentUntil.delete(k);
       }
     }
+    for (const k of this.activeDelivered) {
+      if (ofTransaction(k)) {
+        this.activeDelivered.delete(k);
+      }
+    }
     for (const k of this.lastFingerprint.keys()) {
-      if (k.startsWith(`${transactionId}:`)) {
+      if (k.startsWith(`${sessionId}:`)) {
         this.lastFingerprint.delete(k);
       }
     }

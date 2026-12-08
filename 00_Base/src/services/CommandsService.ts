@@ -18,12 +18,12 @@ import { CommandExecutor } from '../util/CommandExecutor.js';
 import type {
   GetChargingStationByIdQueryResult,
   GetChargingStationByIdQueryVariables,
-  GetTransactionByTransactionIdQueryResult,
-  GetTransactionByTransactionIdQueryVariables,
+  GetTransactionByIdQueryResult,
+  GetTransactionByIdQueryVariables,
 } from '../graphql/index.js';
 import {
   GET_CHARGING_STATION_BY_ID_QUERY,
-  GET_TRANSACTION_BY_TRANSACTION_ID_QUERY,
+  GET_TRANSACTION_BY_ID_QUERY,
   OcpiGraphqlClient,
 } from '../graphql/index.js';
 import type { ILogObj } from 'tslog';
@@ -37,6 +37,7 @@ import type {
   RoamingPartnerDto,
 } from '@zetra/citrineos-base';
 import { EXTRACT_EVSE_ID, EXTRACT_STATION_ID } from '../model/DTO/EvseDTO.js';
+import { OWN_LOCATION_OCPI_ID } from '../model/DTO/LocationDTO.js';
 import { ChargingStationMapper } from '../mapper/ChargingStationMapper.js';
 import { EvseMapper } from '../mapper/LocationMapper.js';
 import { EvseStatus } from '../model/EvseStatus.js';
@@ -44,6 +45,7 @@ import type { OcpiHeaders } from '../model/OcpiHeaders.js';
 import { TokensService } from './TokensService.js';
 import { WhitelistType } from '../model/WhitelistType.js';
 import { getTokenOwnerFromAuthorization } from '../util/helpers.js';
+import { OcpiObjectIdType, parseOcpiObjectId } from '../util/OcpiObjectId.js';
 
 @Service()
 export class CommandsService {
@@ -123,6 +125,19 @@ export class CommandsService {
     });
   }
 
+  private isPublishedLocationOf(
+    station: GetChargingStationByIdQueryResult['ChargingStations'][number],
+    locationId: string,
+  ): boolean {
+    if (station.locationId == null) return false;
+    return (
+      OWN_LOCATION_OCPI_ID({
+        id: station.locationId,
+        ocpiId: station.location?.ocpiId,
+      }) === locationId
+    );
+  }
+
   private async handleReserveNow(
     _reserveNow: ReserveNow,
     _tenantPartner: TenantPartnerDto,
@@ -177,7 +192,10 @@ export class CommandsService {
     );
     if (
       !stationContext ||
-      stationContext.station.locationId?.toString() !== startSession.location_id
+      !this.isPublishedLocationOf(
+        chargingStationResponse.ChargingStations[0],
+        startSession.location_id,
+      )
     ) {
       this.logger.error('Charging station not found for evse_uid', {
         evseUid: startSession.evse_uid,
@@ -282,55 +300,38 @@ export class CommandsService {
     roamingPartner: RoamingPartnerDto | null | undefined,
     ocpiHeaders: OcpiHeaders,
   ): Promise<OcpiCommandResponse> {
-    const transactionResponse = await this.ocpiGraphqlClient.request<
-      GetTransactionByTransactionIdQueryResult,
-      GetTransactionByTransactionIdQueryVariables
-    >(GET_TRANSACTION_BY_TRANSACTION_ID_QUERY, {
-      transactionId: stopSession.session_id,
-    });
-    if (!transactionResponse.Transactions[0]) {
-      this.logger.error('Unknown transaction', {
-        transactionId: stopSession.session_id,
+    const transaction = await this.findTransactionForSessionId(
+      stopSession.session_id,
+      tenantPartner,
+    );
+    if (!transaction?.transactionId) {
+      this.logger.error('Unknown session', {
+        sessionId: stopSession.session_id,
       });
-      return ResponseGenerator.buildGenericSuccessResponse(
-        {
-          result: CommandResponseType.UNKNOWN_SESSION,
-          timeout: this.config.commands.timeout,
-        },
-        'Session not found',
-      );
+      return this.buildSessionNotFoundResponse();
     }
-    const transaction = transactionResponse.Transactions[0];
     const sessionTokenOwner = getTokenOwnerFromAuthorization(
       transaction.authorization ?? {},
     );
     const requestingPartner = roamingPartner ?? tenantPartner;
-    if (sessionTokenOwner) {
-      if (
-        requestingPartner.countryCode !== sessionTokenOwner.countryCode ||
-        requestingPartner.partyId !== sessionTokenOwner.partyId
-      ) {
-        this.logger.error('Token information does not match credentials');
-        return ResponseGenerator.buildInvalidOrMissingParametersResponse(
-          {
-            result: CommandResponseType.REJECTED,
-            timeout: this.config.commands.timeout,
-          },
-          'Token information does not match credentials',
-        );
-      }
-    } else if (transaction.remoteStartId == null) {
+    // Another partner's session gets the same answer as an unknown id: session ids are
+    // sequential, so a distinct answer would tell a prober which sessions are roaming or app.
+    if (!sessionTokenOwner) {
+      // No partner token: not started through OCPI (e.g. our own app's remote starts)
       this.logger.error(
         'Session authorization is not linked to a tenant partner',
         { transactionId: transaction.transactionId },
       );
-      return ResponseGenerator.buildGenericSuccessResponse(
-        {
-          result: CommandResponseType.REJECTED,
-          timeout: this.config.commands.timeout,
-        },
-        'Token information does not match credentials',
-      );
+      return this.buildSessionNotFoundResponse();
+    }
+    if (
+      requestingPartner.countryCode !== sessionTokenOwner.countryCode ||
+      requestingPartner.partyId !== sessionTokenOwner.partyId
+    ) {
+      this.logger.error('Token information does not match credentials', {
+        transactionId: transaction.transactionId,
+      });
+      return this.buildSessionNotFoundResponse();
     }
     if (!transaction.isActive) {
       this.logger.error('Stop session transaction is not active', {
@@ -362,6 +363,7 @@ export class CommandsService {
     this.commandExecutor
       .executeStopSession(
         stopSession,
+        transaction.transactionId,
         tenantPartner,
         chargingStation,
         ocpiHeaders,
@@ -373,6 +375,46 @@ export class CommandsService {
       result: CommandResponseType.ACCEPTED,
       timeout: this.config.commands.timeout,
     });
+  }
+
+  private buildSessionNotFoundResponse(): OcpiCommandResponse {
+    return ResponseGenerator.buildGenericSuccessResponse(
+      {
+        result: CommandResponseType.UNKNOWN_SESSION,
+        timeout: this.config.commands.timeout,
+      },
+      'Session not found',
+    );
+  }
+
+  /**
+   * Our session ids are {tenant country}*{tenant party}*R{Transactions.id} (see
+   * util/OcpiObjectId.ts). An id of another format or of another tenant is unknown.
+   */
+  private async findTransactionForSessionId(
+    sessionId: string,
+    tenantPartner: TenantPartnerDto,
+  ): Promise<
+    GetTransactionByIdQueryResult['Transactions'][number] | undefined
+  > {
+    const parsed = parseOcpiObjectId(sessionId, OcpiObjectIdType.SESSION);
+    const tenant = tenantPartner.tenant;
+    if (
+      !parsed ||
+      tenant?.id == null ||
+      parsed.countryCode !== tenant.countryCode?.toUpperCase() ||
+      parsed.partyId !== tenant.partyId?.toUpperCase()
+    ) {
+      return undefined;
+    }
+    const response = await this.ocpiGraphqlClient.request<
+      GetTransactionByIdQueryResult,
+      GetTransactionByIdQueryVariables
+    >(GET_TRANSACTION_BY_ID_QUERY, {
+      id: parsed.number,
+      tenantId: tenant.id,
+    });
+    return response.Transactions[0];
   }
 
   private async handleUnlockConnector(
@@ -391,7 +433,10 @@ export class CommandsService {
     );
     if (
       !chargingStation ||
-      chargingStation.locationId?.toString() !== unlockConnector.location_id
+      !this.isPublishedLocationOf(
+        chargingStationResponse.ChargingStations[0],
+        unlockConnector.location_id,
+      )
     ) {
       this.logger.error('Charging station not found for evse_uid', {
         evseUid: unlockConnector.evse_uid,

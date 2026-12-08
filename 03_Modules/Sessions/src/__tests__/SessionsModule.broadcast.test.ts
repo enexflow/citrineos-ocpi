@@ -91,6 +91,8 @@ jest.mock('@citrineos/ocpi-base', () => {
     async shutdown(): Promise<void> {
       await this._receiver.shutdown();
     }
+    async initHandlers(): Promise<void> {}
+    async stopHandlers(): Promise<void> {}
   }
 
   class RabbitMqDtoReceiver {
@@ -122,8 +124,10 @@ jest.mock('@citrineos/ocpi-base', () => {
     SessionBroadcaster,
     CdrBroadcaster,
     OcpiGraphqlClient,
-    GET_TRANSACTION_BY_TRANSACTION_ID_QUERY:
-      'GET_TRANSACTION_BY_TRANSACTION_ID_QUERY',
+    GET_TRANSACTION_FOR_BROADCAST_QUERY: 'GET_TRANSACTION_FOR_BROADCAST_QUERY',
+    FIND_ENDED_ROAMING_TRANSACTIONS_QUERY:
+      'FIND_ENDED_ROAMING_TRANSACTIONS_QUERY',
+    FIND_CDRS_BY_TRANSACTION_IDS_QUERY: 'FIND_CDRS_BY_TRANSACTION_IDS_QUERY',
     logDbBroadcast: jest.fn(),
   };
 });
@@ -147,6 +151,7 @@ describe('SessionsModule broadcast wiring', () => {
   } as TransactionDto['tenant'];
 
   const baseTransaction = {
+    id: 501,
     transactionId: 'tx-1',
     tenant,
     isActive: true,
@@ -200,6 +205,33 @@ describe('SessionsModule broadcast wiring', () => {
       );
     });
 
+    it('loads the transaction by Transactions.id, not by the OCPP transactionId', async () => {
+      mockOcpiGraphqlClient.request.mockResolvedValueOnce({
+        Transactions: [baseTransaction],
+      });
+
+      await mod.handleTransactionInsert(
+        makeEvent(baseTransaction, DtoEventType.INSERT),
+      );
+
+      // The OCPP transactionId is only unique per station: another station can reuse 'tx-1'
+      expect(mockOcpiGraphqlClient.request).toHaveBeenCalledWith(
+        'GET_TRANSACTION_FOR_BROADCAST_QUERY',
+        { id: 501 },
+      );
+    });
+
+    it('does not query or broadcast when the event has no id', async () => {
+      const { id: _id, ...withoutId } = baseTransaction;
+
+      await mod.handleTransactionInsert(
+        makeEvent(withoutId as TransactionDto, DtoEventType.INSERT),
+      );
+
+      expect(mockOcpiGraphqlClient.request).not.toHaveBeenCalled();
+      expect(broadcastPutSession).not.toHaveBeenCalled();
+    });
+
     it('does nothing when the transaction cannot be found', async () => {
       mockOcpiGraphqlClient.request.mockResolvedValueOnce({ Transactions: [] });
 
@@ -214,6 +246,7 @@ describe('SessionsModule broadcast wiring', () => {
   describe('handleTransactionUpdate', () => {
     it('broadcasts a PATCH for a chargingState-only update (PENDING -> ACTIVE)', async () => {
       const partial = {
+        id: 501,
         transactionId: 'tx-1',
         tenant,
         chargingState: 'Charging',
@@ -243,6 +276,7 @@ describe('SessionsModule broadcast wiring', () => {
 
     it('skips the broadcast when there is no meter progress, no state change and no end', async () => {
       const partial = {
+        id: 501,
         transactionId: 'tx-1',
         tenant,
       } as Partial<TransactionDto>;
@@ -259,6 +293,7 @@ describe('SessionsModule broadcast wiring', () => {
 
     it('broadcasts a PATCH when meter progress is present', async () => {
       const partial = {
+        id: 501,
         transactionId: 'tx-1',
         tenant,
         totalKwh: 5,
@@ -278,6 +313,7 @@ describe('SessionsModule broadcast wiring', () => {
 
     it('on session end: broadcasts PATCH, then triggers CDR broadcast and clears dedupe', async () => {
       const partial = {
+        id: 501,
         transactionId: 'tx-1',
         tenant,
         isActive: false,
@@ -293,7 +329,69 @@ describe('SessionsModule broadcast wiring', () => {
 
       expect(broadcastPatchSession).toHaveBeenCalledTimes(1);
       expect(broadcastPostCdr).toHaveBeenCalledWith(fullTx);
-      expect(clearDedupe).toHaveBeenCalledWith('tx-1');
+      expect(clearDedupe).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 501, tenant }),
+      );
+    });
+  });
+
+  describe('transaction-end catch-up', () => {
+    it('finishTransactionById sends the final session update, then the CDR, then clears the dedupe', async () => {
+      const ended = { ...baseTransaction, isActive: false };
+      mockOcpiGraphqlClient.request.mockResolvedValueOnce({
+        Transactions: [ended],
+      });
+      const order: string[] = [];
+      broadcastPatchSession.mockImplementation(async () => {
+        order.push('session');
+      });
+      broadcastPostCdr.mockImplementation(async () => {
+        order.push('cdr');
+      });
+
+      await mod.finishTransactionById(501);
+
+      expect(mockOcpiGraphqlClient.request).toHaveBeenCalledWith(
+        'GET_TRANSACTION_FOR_BROADCAST_QUERY',
+        { id: 501 },
+      );
+      expect(broadcastPatchSession).toHaveBeenCalledWith(tenant, ended, 42);
+      expect(broadcastPostCdr).toHaveBeenCalledWith(ended);
+      expect(order).toEqual(['session', 'cdr']);
+      expect(clearDedupe).toHaveBeenCalledWith(ended);
+    });
+
+    it('finishTransactionById does nothing when the transaction is gone', async () => {
+      mockOcpiGraphqlClient.request.mockResolvedValueOnce({ Transactions: [] });
+
+      await mod.finishTransactionById(501);
+
+      expect(broadcastPatchSession).not.toHaveBeenCalled();
+      expect(broadcastPostCdr).not.toHaveBeenCalled();
+    });
+
+    it('starts with the event handlers and stops with them (leader only)', async () => {
+      const catchUp = mod.transactionEndCatchUp!;
+      const start = jest.spyOn(catchUp, 'start').mockImplementation(() => {});
+      const stop = jest.spyOn(catchUp, 'stop').mockResolvedValue(undefined);
+
+      await mod.initHandlers();
+      expect(start).toHaveBeenCalledTimes(1);
+
+      await mod.stopHandlers();
+      expect(stop).toHaveBeenCalledTimes(1);
+    });
+
+    it('is not created when disabled in config', () => {
+      const disabled = new SessionsModule(
+        { events: { catchUp: { enabled: false } } } as OcpiConfig,
+        new Logger({ type: 'hidden' }),
+        mockOcpiGraphqlClient as never,
+        {} as never,
+        {} as never,
+      );
+
+      expect(disabled.transactionEndCatchUp).toBeUndefined();
     });
   });
 });
