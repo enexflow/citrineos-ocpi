@@ -33,6 +33,7 @@ import { PaginatedParams } from '../../controllers/param/PaginatedParams';
 import {
   FIND_SESSION_P2P_QUERY,
   GET_SESSION_BY_OCPI_ID,
+  GET_SESSIONS_PAGINATED,
   GET_SESSION_BY_OCPI_ID_ROAMING_QUERY,
   INSERT_SESSION_MUTATION,
   UPDATE_SESSION_BY_PK_MUTATION,
@@ -179,6 +180,29 @@ describe('SessionsService', () => {
       );
     });
 
+    it('should return the total across all pages, not the page size', async () => {
+      mockGraphqlClient.request.mockResolvedValue({
+        Transactions_aggregate: { aggregate: { count: 23 } },
+        Transactions: [{}, {}],
+      });
+      mockSessionMapper.mapTransactionsToSessions.mockResolvedValue([
+        mockOcpiSession,
+        mockOcpiSession,
+      ]);
+
+      const params = new PaginatedParams();
+      params.limit = 2;
+      params.offset = 0;
+
+      const result = await service.getSessions(
+        new OcpiHeaders('FR', 'ZTA', 'FR', 'TMS'),
+        params,
+      );
+
+      expect(result.data).toHaveLength(2);
+      expect(result.count).toBe(23);
+    });
+
     it('should apply date filters when provided', async () => {
       mockGraphqlClient.request.mockResolvedValue({ Transactions: [] });
 
@@ -267,6 +291,29 @@ describe('SessionsService', () => {
       );
 
       expect(result).toBeUndefined();
+    });
+  });
+
+  describe('getReceivedSessionsPaginated (Receiver GET list)', () => {
+    it('should return the total across all pages, not the page size', async () => {
+      mockGraphqlClient.request.mockResolvedValue({
+        Sessions_aggregate: { aggregate: { count: 31 } },
+        Sessions: [mockDbRow],
+      });
+
+      const params = new PaginatedParams();
+      params.limit = 1;
+      params.offset = 0;
+
+      const result = await service.getReceivedSessionsPaginated(42, params);
+
+      expect(mockGraphqlClient.request).toHaveBeenCalledWith(
+        GET_SESSIONS_PAGINATED,
+        { limit: 1, offset: 0, where: { tenantPartnerId: { _eq: 42 } } },
+      );
+      expect(result.data).toHaveLength(1);
+      expect(result.data[0].id).toBe('sess-001');
+      expect(result.count).toBe(31);
     });
   });
 

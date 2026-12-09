@@ -175,6 +175,8 @@ describe('TariffsService', () => {
   describe('getTariffs', () => {
     it('should return paginated tariffs with tenantPartnerId IS NULL filter', async () => {
       mockGraphqlClient.request.mockResolvedValue({
+        // Total matching the filter, across all pages
+        Tariffs_aggregate: { aggregate: { count: 17 } },
         // One current-format id, one legacy: both are sent as stored.
         Tariffs: [
           mockCoreTariff,
@@ -205,7 +207,8 @@ describe('TariffsService', () => {
         }),
       );
       expect(result.data).toHaveLength(2);
-      expect(result.count).toBe(2);
+      // The total across all pages, not the size of this page
+      expect(result.count).toBe(17);
       // The stored id, never one built from the tenant and the numeric id
       expect(result.data[0].id).toBe('FR*HYX*T000001');
       expect(result.data[1].id).toBe('FRHYXT000002');

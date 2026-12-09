@@ -475,7 +475,7 @@ export class TokensService {
     }
     return {
       data: mappedTokens,
-      count: mappedTokens.length,
+      count: result.Authorizations_aggregate?.aggregate?.count ?? 0,
     };
   }
 
