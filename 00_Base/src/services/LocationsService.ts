@@ -78,6 +78,7 @@ import type {
   DeleteLocationSummary,
 } from '../index.js';
 import { EndpointIdentifier } from '../model/EndpointIdentifier.js';
+import { buildOurLocationsWhere } from './ourLocationsWhere.js';
 
 export type KnownLocationRef = {
   id: number;
@@ -106,20 +107,13 @@ export class LocationsService {
     );
     const limit = paginatedParams?.limit ?? DEFAULT_LIMIT;
     const offset = paginatedParams?.offset ?? DEFAULT_OFFSET;
-    const where: Locations_Bool_Exp = {
-      Tenant: {
-        countryCode: { _eq: ocpiHeaders.toCountryCode },
-        partyId: { _eq: ocpiHeaders.toPartyId },
+    const where: Locations_Bool_Exp = buildOurLocationsWhere({
+      tenant: {
+        countryCode: ocpiHeaders.toCountryCode,
+        partyId: ocpiHeaders.toPartyId,
       },
-      ownerTenantPartnerId: { _is_null: true },
-      roamingPartnerId: { _is_null: true },
-      deletedAt: { _is_null: true },
-      // don't expose OCPI-disabled locations (null = not disabled)
-      _or: [
-        { disableOCPI: { _is_null: true } },
-        { disableOCPI: { _eq: false } },
-      ],
-    };
+      includeOcpiDisabled: false,
+    });
     const dateFilters: any = {};
     if (paginatedParams?.dateFrom)
       dateFilters._gte = paginatedParams.dateFrom.toISOString();
@@ -168,23 +162,18 @@ export class LocationsService {
     locationId: string,
     ocpiHeaders: OcpiHeaders,
   ): Locations_Bool_Exp {
+    // both parts can carry a top-level _or (numeric id fallback, disableOCPI),
+    // so they are combined with _and rather than spread into one object
     return {
-      Tenant: {
-        countryCode: { _eq: ocpiHeaders.toCountryCode },
-        partyId: { _eq: ocpiHeaders.toPartyId },
-      },
-      ownerTenantPartnerId: { _is_null: true },
-      roamingPartnerId: { _is_null: true },
-      deletedAt: { _is_null: true },
       _and: [
         OWN_LOCATION_ID_FILTER(locationId),
-        // don't expose OCPI-disabled locations (null = not disabled)
-        {
-          _or: [
-            { disableOCPI: { _is_null: true } },
-            { disableOCPI: { _eq: false } },
-          ],
-        },
+        buildOurLocationsWhere({
+          tenant: {
+            countryCode: ocpiHeaders.toCountryCode,
+            partyId: ocpiHeaders.toPartyId,
+          },
+          includeOcpiDisabled: false,
+        }),
       ],
     };
   }
