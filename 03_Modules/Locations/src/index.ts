@@ -296,7 +296,10 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
       evseDto.tenant!,
       evse as unknown as EvseDto,
       new Date(),
-      station as unknown as ChargingStationDto,
+      OWN_LOCATION_OCPI_ID({
+        id: station.locationId,
+        ocpiId: station.location?.ocpiId,
+      }),
       status,
     );
   }

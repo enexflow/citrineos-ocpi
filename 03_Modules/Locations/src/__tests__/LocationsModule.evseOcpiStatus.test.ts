@@ -67,6 +67,16 @@ jest.mock('@citrineos/ocpi-base', () => {
             : 'AVAILABLE',
       ),
     },
+    // stand-in for the real one: the linked Tariff's ocpiTariffId
+    ConnectorMapper: {
+      publishedTariffIds: (
+        _connectorId: unknown,
+        links?: Array<{ Tariff?: { ocpiTariffId?: string | null } | null }>,
+      ) =>
+        links?.flatMap((l) =>
+          l.Tariff?.ocpiTariffId ? [l.Tariff.ocpiTariffId] : [],
+        ),
+    },
     GET_CHARGING_STATION_BY_ID_QUERY: 'GET_CHARGING_STATION_BY_ID_QUERY',
     GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY:
       'GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY',
@@ -74,6 +84,8 @@ jest.mock('@citrineos/ocpi-base', () => {
     OcpiConfigToken: new TypediToken('ocpi.config'),
     OcpiGraphqlClient: class {},
     OcpiModule: class {},
+    OWN_LOCATION_OCPI_ID: (location: { id?: number; ocpiId?: string | null }) =>
+      location.ocpiId ?? String(location.id),
     RabbitMqDtoReceiver,
     logDbBroadcast: jest.fn(),
   };
@@ -161,9 +173,9 @@ describe('LocationsModule EVSE ocpiStatus', () => {
 
     const patchCall = () => {
       expect(broadcaster.broadcastPatchEvseStatus).toHaveBeenCalledTimes(1);
-      const [t, evse, lastUpdated, cs, status] =
+      const [t, evse, lastUpdated, locationOcpiId, status] =
         broadcaster.broadcastPatchEvseStatus.mock.calls[0];
-      return { t, evse, lastUpdated, cs, status };
+      return { t, evse, lastUpdated, locationOcpiId, status };
     };
 
     it('PATCHes REMOVED, not the status computed from its Charging connector', async () => {
@@ -174,12 +186,13 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       expect(request).toHaveBeenCalledWith('GET_CHARGING_STATION_BY_ID_QUERY', {
         id: 'ST1',
       });
-      const { t, evse, cs, status } = patchCall();
+      const { t, evse, locationOcpiId, status } = patchCall();
       expect(status).toBe('REMOVED');
       expect(t).toBe(tenant);
       // the station row's EVSE, which carries the evseTypeId of the OCPI uid
       expect(evse).toMatchObject({ id: 5, stationId: 'ST1', evseTypeId: 1 });
-      expect(cs).toMatchObject({ id: 'ST1', locationId: 42 });
+      // no ocpiId on the location: published under its row id
+      expect(locationOcpiId).toBe('42');
       expect(EvseMapper.mapEvseStatusFromConnectors).not.toHaveBeenCalled();
     });
 
@@ -318,7 +331,7 @@ describe('LocationsModule EVSE ocpiStatus', () => {
         evseId: 5,
         stationId: 'ST1',
         updatedAt: '2026-11-18T10:00:00Z',
-        tariffs: [{ tariffOcpiId: 'T1' }],
+        tariffs: [{ tariffOcpiId: 'T1', Tariff: { ocpiTariffId: 'T1' } }],
         ChargingStation: {
           locationId: 42,
           Location: { ownerTenantPartnerId: null, disableOCPI: false },
