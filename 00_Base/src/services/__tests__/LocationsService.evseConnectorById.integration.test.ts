@@ -35,7 +35,7 @@ const REAL_CONNECTOR_ID = 111; // OCPP connector 11
 describe('LocationsService.getEvseById / getConnectorById', () => {
   let stack: OcpiTestStack;
   let service: LocationsService;
-  let locationId: number;
+  let locationId: string;
   const headers = new OcpiHeaders('FR', 'EMS', 'FR', 'CPO');
 
   beforeAll(async () => {
@@ -80,7 +80,7 @@ describe('LocationsService.getEvseById / getConnectorById', () => {
        VALUES (${t.id}, now(), now()) RETURNING id`,
       { type: 'SELECT' as any },
     );
-    locationId = loc.id;
+    locationId = String(loc.id);
 
     await stack.sequelize.query(
       `INSERT INTO "ChargingStations" (id, "locationId", "tenantId", "createdAt", "updatedAt")

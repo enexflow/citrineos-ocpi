@@ -360,12 +360,18 @@ export const GET_EVSE_BY_ID_QUERY = gql`
             vendorErrorCode
             createdAt
             updatedAt
-            tariffs: ConnectorTariffs {
+            tariffs: ConnectorTariffs(
+              where: { tenantPartnerId: { _is_null: true } }
+            ) {
               id
               tariffOcpiId
               connectorOcpiId
               tariffId
               connectorId
+              Tariff {
+                id
+                ocpiTariffId
+              }
             }
           }
         }
@@ -408,12 +414,18 @@ export const GET_CONNECTOR_BY_ID_QUERY = gql`
             vendorErrorCode
             createdAt
             updatedAt
-            tariffs: ConnectorTariffs {
+            tariffs: ConnectorTariffs(
+              where: { tenantPartnerId: { _is_null: true } }
+            ) {
               id
               tariffOcpiId
               connectorOcpiId
               tariffId
               connectorId
+              Tariff {
+                id
+                ocpiTariffId
+              }
             }
           }
         }
