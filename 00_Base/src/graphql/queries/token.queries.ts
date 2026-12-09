@@ -268,6 +268,11 @@ export const GET_AUTHORIZATIONS_PAGINATED = gql`
     $offset: Int
     $where: Authorizations_bool_exp!
   ) {
+    Authorizations_aggregate(where: $where) {
+      aggregate {
+        count
+      }
+    }
     Authorizations(
       limit: $limit
       offset: $offset

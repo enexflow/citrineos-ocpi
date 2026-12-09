@@ -89,6 +89,11 @@ export const GET_TARIFF_FOR_BROADCAST_QUERY = gql`
 
 export const GET_TARIFFS_QUERY = gql`
   query GetTariffs($limit: Int, $offset: Int, $where: Tariffs_bool_exp!) {
+    Tariffs_aggregate(where: $where) {
+      aggregate {
+        count
+      }
+    }
     Tariffs(
       limit: $limit
       offset: $offset
