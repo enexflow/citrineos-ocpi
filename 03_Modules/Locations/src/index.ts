@@ -17,6 +17,7 @@ import {
   ConnectorMapper,
   DtoEventObjectType,
   DtoEventType,
+  EvseActivityService,
   EvseMapper,
   EvseStatusPushState,
   GET_CHARGING_STATION_BY_ID_QUERY,
@@ -113,6 +114,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     readonly locationsBroadcaster: LocationsBroadcaster,
     readonly ocpiGraphqlClient: OcpiGraphqlClient,
     readonly evseStatusPushState: EvseStatusPushState,
+    readonly evseActivityService: EvseActivityService,
   ) {
     super(config, new RabbitMqDtoReceiver(config, logger), logger);
   }
@@ -440,46 +442,9 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     reason: string,
   ): Promise<void> {
     await this.evseStatusPushState.runExclusive(stationId, async () => {
-      const response = await this.ocpiGraphqlClient.request<
-        GetChargingStationByIdQueryResult,
-        GetChargingStationByIdQueryVariables
-      >(GET_CHARGING_STATION_BY_ID_QUERY, { id: stationId });
-      const station = response.ChargingStations[0];
-      if (!station) {
-        this._logger.error(
-          `Charging Station not found for ID ${stationId}, cannot broadcast.`,
-        );
-        return;
-      }
-      // partner-owned location, or OCPI disabled on it
-      if (
-        station.location?.ownerTenantPartnerId != null ||
-        station.location?.disableOCPI === true
-      ) {
-        return;
-      }
-      const evse = station.evses?.find((e) => e.id === evseDbId);
-      if (!evse) {
-        this._logger.error(
-          `EVSE ${evseDbId} not found on station ${stationId}`,
-        );
-        return;
-      }
-      // EVSE hidden from OCPI (REMOVED) or not live yet (PLANNED): a computed
-      // status would bring it back at partners
-      if (ocpiStatusOverride(evse.ocpiStatus)) {
-        this._logger.debug(
-          `EVSE ${stationId}::${evse.evseTypeId} has ocpiStatus ${evse.ocpiStatus}, no status PATCH (${reason})`,
-        );
-        return;
-      }
-
-      const status = EvseMapper.mapEvseStatusFromConnectors(
-        (station.connectors?.filter((c) => c.evseId === evseDbId) ??
-          []) as unknown as ConnectorDto[],
-        EvseMapper.activeTransactionConnectorIds(station),
-        EvseMapper.activeTransactionEvseIds(station).has(evseDbId),
-      );
+      const computed = await this.computeEvseStatus(stationId, evseDbId);
+      if (!computed) return;
+      const { status, evse, locationOcpiId } = computed;
       this._logger.info(
         `EVSE ${stationId}::${evse.evseTypeId} status ${status} (${reason})`,
       );
@@ -490,13 +455,84 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
         tenant,
         evse as unknown as EvseDto,
         new Date(),
-        OWN_LOCATION_OCPI_ID({
-          id: station.locationId,
-          ocpiId: station.location?.ocpiId,
-        }),
+        locationOcpiId,
         status,
       );
     });
+  }
+
+  /**
+   * The OCPI status of one of our EVSEs, from its connectors, its transactions
+   * and, for a car still plugged in after its charge, the station history.
+   * Undefined when the EVSE must not get a computed status: partner-owned or
+   * OCPI-disabled location, ocpiStatus REMOVED / PLANNED, or not found.
+   */
+  private async computeEvseStatus(
+    stationId: string,
+    evseDbId: number,
+  ): Promise<
+    | {
+        status: EvseStatus;
+        evse: {
+          id: number;
+          stationId?: string | null;
+          evseTypeId?: number | null;
+        };
+        locationOcpiId: string;
+      }
+    | undefined
+  > {
+    const response = await this.ocpiGraphqlClient.request<
+      GetChargingStationByIdQueryResult,
+      GetChargingStationByIdQueryVariables
+    >(GET_CHARGING_STATION_BY_ID_QUERY, { id: stationId });
+    const station = response.ChargingStations[0];
+    if (!station) {
+      this._logger.error(
+        `Charging Station not found for ID ${stationId}, cannot broadcast.`,
+      );
+      return undefined;
+    }
+    // partner-owned location, or OCPI disabled on it
+    if (
+      station.location?.ownerTenantPartnerId != null ||
+      station.location?.disableOCPI === true
+    ) {
+      return undefined;
+    }
+    const evse = station.evses?.find((e) => e.id === evseDbId);
+    if (!evse) {
+      this._logger.error(`EVSE ${evseDbId} not found on station ${stationId}`);
+      return undefined;
+    }
+    // EVSE hidden from OCPI (REMOVED) or not live yet (PLANNED): a computed
+    // status would bring it back at partners
+    if (ocpiStatusOverride(evse.ocpiStatus)) {
+      this._logger.debug(
+        `EVSE ${stationId}::${evse.evseTypeId} has ocpiStatus ${evse.ocpiStatus}, no computed status`,
+      );
+      return undefined;
+    }
+
+    const connectors =
+      station.connectors?.filter((c) => c.evseId === evseDbId) ?? [];
+    const blockedConnectorIds =
+      await this.evseActivityService.findBlockedConnectorIds([
+        { ...station, evses: [{ ...evse, connectors }] },
+      ]);
+    const status = EvseMapper.mapEvseStatusFromConnectors(
+      connectors as unknown as ConnectorDto[],
+      EvseMapper.activeTransactionConnectorIds(station),
+      EvseMapper.evseActivity(station, evseDbId, blockedConnectorIds),
+    );
+    return {
+      status,
+      evse,
+      locationOcpiId: OWN_LOCATION_OCPI_ID({
+        id: station.locationId,
+        ocpiId: station.location?.ocpiId,
+      }),
+    };
   }
 
   @AsDtoEventHandler(
@@ -606,7 +642,19 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     );
 
     // broadcast the tariff update for gireve partners in Gireve specs format
-    // by sending a patch request to the evse with the new tariff and all the connectors of the evse
+    // by sending a patch request to the evse with the new tariff and all the connectors of the evse.
+    // Gireve wants the EVSE status in it: the same one the status push sends
+    // (CHARGING / BLOCKED from the transactions), not one from the connectors only
+    const computed =
+      row.evseId != null
+        ? await this.computeEvseStatus(row.stationId!, row.evseId)
+        : undefined;
+    if (!computed) {
+      this._logger.warn(
+        `No EVSE status for connector ${row.id}, skipping the Gireve tariff PATCH.`,
+      );
+      return;
+    }
     await this.locationsBroadcaster.broadcastPatchConnectorTariffsGireve(
       tenant!,
       locationId,
@@ -616,7 +664,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
       row.id!,
       tariffIds,
       new Date(payload.updatedAt ?? row.updatedAt),
-      (row.Evse?.activeTransactions?.length ?? 0) > 0,
+      computed.status,
     );
   }
 }

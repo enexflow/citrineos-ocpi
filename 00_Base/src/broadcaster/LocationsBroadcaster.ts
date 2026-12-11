@@ -175,15 +175,11 @@ export class LocationsBroadcaster extends BaseBroadcaster {
     changedConnectorId: number,
     tariffIds: string[],
     lastUpdated: Date,
-    evseHasActiveTransaction = false,
+    // Gireve wants the EVSE status in this PATCH: the caller computes it with
+    // the transactions, so it does not bring a charging EVSE back to AVAILABLE
+    status: EvseStatus,
   ): Promise<void> {
     const path = `/${tenant.countryCode}/${tenant.partyId}/${locationId}/${UID_FORMAT(stationId, evseId)}`;
-    // Gireve wants the EVSE status in this PATCH: it must not bring a charging EVSE back to AVAILABLE
-    const status = EvseMapper.mapEvseStatusFromConnectors(
-      evseConnectors,
-      undefined,
-      evseHasActiveTransaction,
-    );
     const connectors = evseConnectors
       .map((c) => {
         const mapped = ConnectorMapper.fromGraphql(c);

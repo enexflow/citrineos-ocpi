@@ -423,6 +423,20 @@ export type FindSentCdrByTransactionQueryResult = {
   }>
 };
 
+export type GetConnectorStatusChangeSinceQueryVariables = Exact<{
+  stationId: Scalars['String']['input'];
+  evseId: Scalars['Int']['input'];
+  connectorId: Scalars['Int']['input'];
+  since: Scalars['timestamptz']['input'];
+}>;
+
+
+export type GetConnectorStatusChangeSinceQueryResult = {
+  StatusNotifications: Array<{
+    id: number
+  }>
+};
+
 export type GetTransactionEvseQueryVariables = Exact<{
   id: Scalars['Int']['input'];
 }>;
@@ -540,6 +554,10 @@ export type GetChargingStationByIdQueryResult = {
       id: number,
       connectorId?: number | null,
       evseId?: number | null
+    }>,
+    lastEndedTransactions: Array<{
+      evseId?: number | null,
+      endTime?: any | null
     }>,
     tenant: {
       partyId?: string | null,
@@ -818,9 +836,6 @@ export type GetOwnConnectorForTariffBroadcastQueryResult = {
     Evse?: {
       evseTypeId?: number | null,
       ocpiStatus?: string | null,
-      activeTransactions: Array<{
-        id: number
-      }>,
       Connectors: Array<{
         id: number,
         stationId: string,
@@ -1257,6 +1272,13 @@ export type GetOurLocationsQueryResult = {
       locationId: number,
       createdAt: any,
       updatedAt: any,
+      activeTransactions: Array<{
+        evseId?: number | null
+      }>,
+      lastEndedTransactions: Array<{
+        evseId?: number | null,
+        endTime?: any | null
+      }>,
       evses: Array<{
         id: number,
         stationId?: string | null,
@@ -1442,6 +1464,13 @@ export type GetLocationByOcpiIdQueryResult = {
       locationId: number,
       createdAt: any,
       updatedAt: any,
+      activeTransactions: Array<{
+        evseId?: number | null
+      }>,
+      lastEndedTransactions: Array<{
+        evseId?: number | null,
+        endTime?: any | null
+      }>,
       evses: Array<{
         id: number,
         stationId?: string | null,
@@ -1520,6 +1549,13 @@ export type GetEvseByIdQueryResult = {
       locationId: number,
       createdAt: any,
       updatedAt: any,
+      activeTransactions: Array<{
+        evseId?: number | null
+      }>,
+      lastEndedTransactions: Array<{
+        evseId?: number | null,
+        endTime?: any | null
+      }>,
       evses: Array<{
         id: number,
         stationId?: string | null,

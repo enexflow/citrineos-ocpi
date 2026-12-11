@@ -66,6 +66,19 @@ export const GET_OUR_LOCATIONS_QUERY = gql`
         locationId
         createdAt
         updatedAt
+        # EVSE status (EvseActivityService): running and last ended
+        # transaction per EVSE, read through the station (indexed stationId)
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
+        lastEndedTransactions: Transactions(
+          where: { isActive: { _eq: false }, endTime: { _is_null: false } }
+          distinct_on: evseId
+          order_by: [{ evseId: asc }, { endTime: desc }]
+        ) {
+          evseId
+          endTime
+        }
         evses: Evses {
           id
           stationId
@@ -249,6 +262,19 @@ export const GET_OWN_LOCATION_QUERY = gql`
         locationId
         createdAt
         updatedAt
+        # EVSE status (EvseActivityService): running and last ended
+        # transaction per EVSE, read through the station (indexed stationId)
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
+        lastEndedTransactions: Transactions(
+          where: { isActive: { _eq: false }, endTime: { _is_null: false } }
+          distinct_on: evseId
+          order_by: [{ evseId: asc }, { endTime: desc }]
+        ) {
+          evseId
+          endTime
+        }
         evses: Evses {
           id
           stationId
@@ -328,6 +354,19 @@ export const GET_EVSE_BY_ID_QUERY = gql`
         locationId
         createdAt
         updatedAt
+        # EVSE status (EvseActivityService): running and last ended
+        # transaction per EVSE, read through the station (indexed stationId)
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
+        lastEndedTransactions: Transactions(
+          where: { isActive: { _eq: false }, endTime: { _is_null: false } }
+          distinct_on: evseId
+          order_by: [{ evseId: asc }, { endTime: desc }]
+        ) {
+          evseId
+          endTime
+        }
         # the OCPI evse uid is "stationId::evseTypeId" (UID_FORMAT), not the DB id
         evses: Evses(where: { evseTypeId: { _eq: $evseTypeId } }) {
           id
