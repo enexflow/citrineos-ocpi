@@ -377,6 +377,7 @@ export { CredentialsService } from './services/CredentialsService.js';
 export { TokensService } from './services/TokensService.js';
 // export { TokensAdminService } from './services/TokensAdminService.js';
 export { LocationsService } from './services/LocationsService.js';
+export { EvseStatusPushState } from './services/EvseStatusPushState.js';
 export { LocationReceiverService } from './services/LocationReceiverService.js';
 export { LocationsPullService } from './services/LocationsPullService.js';
 export { VersionService } from './services/VersionService.js';
