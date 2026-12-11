@@ -58,25 +58,46 @@ jest.mock('@citrineos/ocpi-base', () => {
       ConnectorTariff: 'ConnectorTariff',
       Transaction: 'Transaction',
     },
-    // stand-in for the real mapping: CHARGING if a transaction runs on the
-    // EVSE or any connector charges
+    // stand-in for the real mapping (EvseMapper.status.test.ts): CHARGING if
+    // a connector charges, or is Occupied with a transaction on the EVSE;
+    // BLOCKED if Occupied after the charge; else AVAILABLE
     EvseMapper: {
       activeTransactionConnectorIds: jest.fn(() => new Set<number>()),
-      activeTransactionEvseIds: jest.fn(
-        (s: { activeTransactions?: Array<{ evseId?: number | null }> }) =>
-          new Set(s.activeTransactions?.map((t) => t.evseId)),
+      evseActivity: jest.fn(
+        (
+          s: { activeTransactions?: Array<{ evseId?: number | null }> },
+          evseDbId: number,
+          blockedConnectorIds?: ReadonlySet<number>,
+        ) => ({
+          hasActiveTransaction:
+            s.activeTransactions?.some((t) => t.evseId === evseDbId) ?? false,
+          blockedConnectorIds,
+        }),
       ),
       mapEvseStatusFromConnectors: jest.fn(
         (
-          connectors: Array<{ status: string }>,
+          connectors: Array<{ id: number; status: string }>,
           _activeTransactionConnectorIds?: unknown,
-          evseHasActiveTransaction = false,
-        ) =>
-          evseHasActiveTransaction ||
-          connectors.some((c) => c.status === 'Charging')
-            ? 'CHARGING'
-            : 'AVAILABLE',
+          activity: {
+            hasActiveTransaction?: boolean;
+            blockedConnectorIds?: ReadonlySet<number>;
+          } = {},
+        ) => {
+          const occupied = connectors.filter((c) => c.status === 'Occupied');
+          if (
+            connectors.some((c) => c.status === 'Charging') ||
+            (activity.hasActiveTransaction && occupied.length > 0)
+          )
+            return 'CHARGING';
+          if (occupied.some((c) => activity.blockedConnectorIds?.has(c.id)))
+            return 'BLOCKED';
+          return 'AVAILABLE';
+        },
       ),
+    },
+    // nothing blocked unless a test says so
+    EvseActivityService: class {
+      findBlockedConnectorIds = jest.fn(async () => new Set<number>());
     },
     // no queue needed here: handlers are awaited one by one
     EvseStatusPushState: class {
@@ -110,7 +131,11 @@ jest.mock('@citrineos/ocpi-base', () => {
 });
 
 import type { IDtoEvent, OcpiConfig } from '@citrineos/ocpi-base';
-import { EvseMapper, EvseStatusPushState } from '@citrineos/ocpi-base';
+import {
+  EvseActivityService,
+  EvseMapper,
+  EvseStatusPushState,
+} from '@citrineos/ocpi-base';
 import type { ILogObj } from 'tslog';
 import { Logger } from 'tslog';
 import { LocationsModule } from '../index.js';
@@ -173,6 +198,7 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       broadcaster as never,
       { request } as never,
       new EvseStatusPushState(),
+      new EvseActivityService({} as never, { request } as never),
     );
   });
 
@@ -344,10 +370,7 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       },
     });
 
-    const row = (
-      ocpiStatus: string | null,
-      activeTransactions: Array<{ id: number }> = [],
-    ) => ({
+    const row = (ocpiStatus: string | null) => ({
       Connectors_by_pk: {
         id: 11,
         evseId: 5,
@@ -358,12 +381,7 @@ describe('LocationsModule EVSE ocpiStatus', () => {
           locationId: 42,
           Location: { ownerTenantPartnerId: null, disableOCPI: false },
         },
-        Evse: {
-          evseTypeId: 1,
-          ocpiStatus,
-          activeTransactions,
-          Connectors: [{ id: 11 }],
-        },
+        Evse: { evseTypeId: 1, ocpiStatus, Connectors: [{ id: 11 }] },
       },
     });
 
@@ -384,7 +402,9 @@ describe('LocationsModule EVSE ocpiStatus', () => {
     );
 
     it('broadcasts when the EVSE has no ocpiStatus', async () => {
-      request.mockResolvedValueOnce(row(null));
+      request
+        .mockResolvedValueOnce(row(null))
+        .mockResolvedValueOnce({ ChargingStations: [station(null)] });
 
       await mod.handleConnectorTariffChange(tariffEvent());
 
@@ -394,20 +414,48 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       expect(
         broadcaster.broadcastPatchConnectorTariffsGireve,
       ).toHaveBeenCalledTimes(1);
-      // no transaction: the Gireve PATCH computes the status without one
+      // the status computed like the status push (connector 11 Charging)
+      expect(request).toHaveBeenLastCalledWith(
+        'GET_CHARGING_STATION_BY_ID_QUERY',
+        { id: 'ST1' },
+      );
       expect(
         broadcaster.broadcastPatchConnectorTariffsGireve.mock.calls[0][8],
-      ).toBe(false);
+      ).toBe('CHARGING');
     });
 
-    it('tells the Gireve PATCH a transaction runs on the EVSE', async () => {
-      request.mockResolvedValueOnce(row(null, [{ id: 900 }]));
+    it('sends Gireve the BLOCKED status of a car still plugged in after its charge', async () => {
+      const plugged = {
+        ...station(null),
+        connectors: [{ id: 11, evseId: 5, status: 'Occupied' }],
+      };
+      request
+        .mockResolvedValueOnce(row(null))
+        .mockResolvedValueOnce({ ChargingStations: [plugged] });
+      (
+        mod.evseActivityService.findBlockedConnectorIds as jest.Mock
+      ).mockResolvedValueOnce(new Set([11]));
 
       await mod.handleConnectorTariffChange(tariffEvent());
 
       expect(
         broadcaster.broadcastPatchConnectorTariffsGireve.mock.calls[0][8],
-      ).toBe(true);
+      ).toBe('BLOCKED');
+    });
+
+    it('skips only the Gireve PATCH when the EVSE status cannot be computed', async () => {
+      request
+        .mockResolvedValueOnce(row(null))
+        .mockResolvedValueOnce({ ChargingStations: [] });
+
+      await mod.handleConnectorTariffChange(tariffEvent());
+
+      expect(broadcaster.broadcastPatchConnectorTariffs).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(
+        broadcaster.broadcastPatchConnectorTariffsGireve,
+      ).not.toHaveBeenCalled();
     });
   });
 
@@ -527,25 +575,49 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       expect(locationOcpiId).toBe('FR*ZET*P000880');
     });
 
-    it('Started then Occupied: CHARGING from the start, kept on Occupied', async () => {
+    it('Started then Occupied: CHARGING once the car is reported', async () => {
       startTransaction();
       await mod.handleTransactionChange(transactionInsert());
       connectorStatus = 'Occupied';
       await mod.handleConnectorUpdate(connectorEvent());
 
-      // the second CHARGING is dropped by the broadcaster (same as last sent)
-      expect(pushed()).toEqual(['CHARGING', 'CHARGING']);
+      // the first AVAILABLE is dropped by the broadcaster (same as last sent)
+      expect(pushed()).toEqual(['AVAILABLE', 'CHARGING']);
     });
 
-    it('Ended with the cable still plugged: AVAILABLE', async () => {
+    it('Ended with the cable still plugged: BLOCKED', async () => {
       connectorStatus = 'Occupied';
       endTransaction();
+      (
+        mod.evseActivityService.findBlockedConnectorIds as jest.Mock
+      ).mockResolvedValueOnce(new Set([11]));
 
       await mod.handleTransactionChange(transactionUpdate({ isActive: false }));
 
       expect(request).toHaveBeenCalledWith('GET_TRANSACTION_EVSE_QUERY', {
         id: 900,
       });
+      // asked about this EVSE only, with its connectors
+      const [stations] = (
+        mod.evseActivityService.findBlockedConnectorIds as jest.Mock
+      ).mock.calls[0];
+      expect(stations).toHaveLength(1);
+      expect(stations[0].evses).toEqual([
+        expect.objectContaining({
+          id: 5,
+          evseTypeId: 1,
+          connectors: [{ id: 11, evseId: 5, status: 'Occupied' }],
+        }),
+      ]);
+      expect(pushed()).toEqual(['BLOCKED']);
+    });
+
+    it('a transaction the station never closed does not make an idle EVSE CHARGING', async () => {
+      connectorStatus = 'Available';
+      startTransaction();
+
+      await mod.handleConnectorUpdate(connectorEvent(false));
+
       expect(pushed()).toEqual(['AVAILABLE']);
     });
 
@@ -567,6 +639,7 @@ describe('LocationsModule EVSE ocpiStatus', () => {
     });
 
     it('recomputes when a later TransactionEvent sets the EVSE', async () => {
+      connectorStatus = 'Occupied';
       startTransaction();
 
       await mod.handleTransactionChange(transactionUpdate({ evseId: 5 }));
