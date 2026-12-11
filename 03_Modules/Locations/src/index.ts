@@ -6,6 +6,8 @@ import type {
   GetChargingStationByIdQueryVariables,
   GetOwnConnectorForTariffBroadcastQueryVariables,
   GetOwnConnectorForTariffBroadcastQueryResult,
+  GetTransactionEvseQueryResult,
+  GetTransactionEvseQueryVariables,
   IDtoEvent,
   OcpiConfig,
 } from '@citrineos/ocpi-base';
@@ -16,8 +18,10 @@ import {
   DtoEventObjectType,
   DtoEventType,
   EvseMapper,
+  EvseStatusPushState,
   GET_CHARGING_STATION_BY_ID_QUERY,
   GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY,
+  GET_TRANSACTION_EVSE_QUERY,
   LocationsBroadcaster,
   OcpiConfigToken,
   OcpiGraphqlClient,
@@ -92,6 +96,15 @@ type ConnectorTariffNotifyPayload = {
   updatedAt: string;
   tenant?: TenantDto;
 };
+// INSERT: the whole row; UPDATE: id, transactionId, tenantId, updatedAt and the
+// changed columns only
+type TransactionNotifyPayload = {
+  id: number;
+  transactionId?: string;
+  isActive?: boolean;
+  evseId?: number | null;
+  tenant?: TenantDto;
+};
 @Service()
 export class LocationsModule extends AbstractDtoModule implements OcpiModule {
   constructor(
@@ -99,6 +112,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     readonly logger: Logger<ILogObj>,
     readonly locationsBroadcaster: LocationsBroadcaster,
     readonly ocpiGraphqlClient: OcpiGraphqlClient,
+    readonly evseStatusPushState: EvseStatusPushState,
   ) {
     super(config, new RabbitMqDtoReceiver(config, logger), logger);
   }
@@ -361,74 +375,128 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
       );
       return;
     }
-    // if the connector is not owned by a tenant partner, we can broadcast the update
-    const tenant = connectorDto.tenant;
+    // every update, not only status changes: the TriggerMessage
+    // StatusNotification every 15 min then repairs a missed push (no PATCH
+    // when the status is unchanged)
+    await this.pushEvseStatus(
+      connectorDto.tenant!,
+      connectorDto.stationId!,
+      connectorDto.evseId!,
+      `connector ${connectorDto.id} ${event.isStatusChanged ? `status ${connectorDto.status}` : 'update'}`,
+    );
+  }
 
-    const chargingStationResponse = await this.ocpiGraphqlClient.request<
-      GetChargingStationByIdQueryResult,
-      GetChargingStationByIdQueryVariables
-    >(GET_CHARGING_STATION_BY_ID_QUERY, { id: connectorDto.stationId! });
-    if (!chargingStationResponse.ChargingStations[0]) {
-      logDbBroadcast(
-        this._logger,
-        'error',
-        `Charging Station not found for ID ${connectorDto.stationId}, cannot broadcast.`,
-      );
-      return;
-    }
-    connectorDto.chargingStation = chargingStationResponse
-      .ChargingStations[0] as unknown as ChargingStationDto;
+  @AsDtoEventHandler(
+    DtoEventType.INSERT,
+    DtoEventObjectType.Transaction,
+    'TransactionNotification',
+  )
+  @AsDtoEventHandler(
+    DtoEventType.UPDATE,
+    DtoEventObjectType.Transaction,
+    'TransactionNotification',
+  )
+  async handleTransactionChange(
+    event: IDtoEvent<TransactionNotifyPayload>,
+  ): Promise<void> {
+    const payload = event._payload;
+    // a start or an end (isActive), or the EVSE set by a later TransactionEvent
+    // (evseId); meter updates leave the EVSE status as it is
+    if (!('isActive' in payload) && !('evseId' in payload)) return;
+    logDbBroadcast(
+      this._logger,
+      'debug',
+      'Handling Transaction change for EVSE status:',
+      event,
+    );
 
-    if (event.isStatusChanged) {
-      const chargingStationDto = connectorDto.chargingStation!;
-      const evseDto = chargingStationDto.evses?.find(
-        (e: EvseDto) => e.id === connectorDto.evseId,
-      );
-      if (!evseDto) {
+    const result = await this.ocpiGraphqlClient.request<
+      GetTransactionEvseQueryResult,
+      GetTransactionEvseQueryVariables
+    >(GET_TRANSACTION_EVSE_QUERY, { id: payload.id });
+    const transaction = result.Transactions_by_pk;
+    if (!transaction?.stationId || transaction.evseId == null) return;
+
+    await this.pushEvseStatus(
+      payload.tenant!,
+      transaction.stationId,
+      transaction.evseId,
+      `transaction ${payload.transactionId ?? payload.id} ${transaction.isActive ? 'active' : 'ended'}`,
+    );
+  }
+
+  /**
+   * Recomputes the OCPI status of one of our EVSEs from the DB and PATCHes it
+   * when it differs from the last one sent. Called on connector updates and on
+   * transaction start/end: in OCPP 2.0.1 the station sends Occupied before
+   * TransactionEvent Started, and the end of a transaction changes no
+   * connector status. One station at a time, so the later event reads the DB
+   * after the earlier one has pushed.
+   */
+  private async pushEvseStatus(
+    tenant: TenantDto,
+    stationId: string,
+    evseDbId: number,
+    reason: string,
+  ): Promise<void> {
+    await this.evseStatusPushState.runExclusive(stationId, async () => {
+      const response = await this.ocpiGraphqlClient.request<
+        GetChargingStationByIdQueryResult,
+        GetChargingStationByIdQueryVariables
+      >(GET_CHARGING_STATION_BY_ID_QUERY, { id: stationId });
+      const station = response.ChargingStations[0];
+      if (!station) {
         this._logger.error(
-          `EVSE ${connectorDto.evseId} not found on station ${connectorDto.stationId}`,
+          `Charging Station not found for ID ${stationId}, cannot broadcast.`,
+        );
+        return;
+      }
+      // partner-owned location, or OCPI disabled on it
+      if (
+        station.location?.ownerTenantPartnerId != null ||
+        station.location?.disableOCPI === true
+      ) {
+        return;
+      }
+      const evse = station.evses?.find((e) => e.id === evseDbId);
+      if (!evse) {
+        this._logger.error(
+          `EVSE ${evseDbId} not found on station ${stationId}`,
         );
         return;
       }
       // EVSE hidden from OCPI (REMOVED) or not live yet (PLANNED): a computed
       // status would bring it back at partners
-      if (ocpiStatusOverride(evseDto.ocpiStatus)) {
-        logDbBroadcast(
-          this._logger,
-          'debug',
-          `Connector status change on EVSE with ocpiStatus ${evseDto.ocpiStatus}, skipping broadcast.`,
-          event,
+      if (ocpiStatusOverride(evse.ocpiStatus)) {
+        this._logger.debug(
+          `EVSE ${stationId}::${evse.evseTypeId} has ocpiStatus ${evse.ocpiStatus}, no status PATCH (${reason})`,
         );
         return;
       }
-      const evseConnectors =
-        chargingStationDto.connectors?.filter(
-          (c: ConnectorDto) => c.evseId === connectorDto.evseId,
-        ) ?? [];
-      const evseStatus = EvseMapper.mapEvseStatusFromConnectors(
-        evseConnectors,
-        EvseMapper.activeTransactionConnectorIds(
-          chargingStationResponse.ChargingStations[0],
-        ),
+
+      const status = EvseMapper.mapEvseStatusFromConnectors(
+        (station.connectors?.filter((c) => c.evseId === evseDbId) ??
+          []) as unknown as ConnectorDto[],
+        EvseMapper.activeTransactionConnectorIds(station),
+        EvseMapper.activeTransactionEvseIds(station).has(evseDbId),
+      );
+      this._logger.info(
+        `EVSE ${stationId}::${evse.evseTypeId} status ${status} (${reason})`,
       );
 
+      // now, not the connector's updatedAt: a transaction-driven push must not
+      // carry an older last_updated than the previous one
       await this.locationsBroadcaster.broadcastPatchEvseStatus(
-        tenant!,
-        evseDto,
-        connectorDto.updatedAt!,
+        tenant,
+        evse as unknown as EvseDto,
+        new Date(),
         OWN_LOCATION_OCPI_ID({
-          id: chargingStationDto.locationId,
-          ocpiId: chargingStationResponse.ChargingStations[0].location?.ocpiId,
+          id: station.locationId,
+          ocpiId: station.location?.ocpiId,
         }),
-        evseStatus,
+        status,
       );
-      return;
-    }
-
-    // await this.locationsBroadcaster.broadcastPatchConnector(
-    //   tenant!,
-    //   connectorDto,
-    // );
+    });
   }
 
   @AsDtoEventHandler(
@@ -548,6 +616,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
       row.id!,
       tariffIds,
       new Date(payload.updatedAt ?? row.updatedAt),
+      (row.Evse?.activeTransactions?.length ?? 0) > 0,
     );
   }
 }
