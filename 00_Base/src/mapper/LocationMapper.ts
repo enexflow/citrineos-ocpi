@@ -497,9 +497,27 @@ export class EvseMapper {
     );
   }
 
+  /**
+   * DB ids of the EVSEs with an active transaction. Per EVSE, not per connector:
+   * TransactionEvent.evse.connectorId is optional in OCPP 2.0.1, so
+   * Transactions.connectorId can stay null for a running charge.
+   */
+  static activeTransactionEvseIds(station: {
+    activeTransactions?: Array<{ evseId?: number | null }> | null;
+  }): ReadonlySet<number> {
+    return new Set(
+      station.activeTransactions
+        ?.map((transaction) => transaction.evseId)
+        .filter((evseId): evseId is number => evseId != null) ?? [],
+    );
+  }
+
   static mapEvseStatusFromConnectors(
     connectors: ConnectorDto[],
     activeTransactionConnectorIds?: ReadonlySet<number>,
+    // a session runs on this EVSE: CHARGING whatever the connector reports
+    // (2.0.1 sends Occupied, before or after TransactionEvent Started)
+    evseHasActiveTransaction = false,
   ): EvseStatus {
     if (!connectors || connectors.length === 0) {
       return EvseStatus.UNKNOWN;
@@ -516,15 +534,17 @@ export class EvseMapper {
         connector.id == null ||
         !activeTransactionConnectorIds.has(connector.id));
 
-    const anyInUse = connectors.some(
-      (c) =>
-        isOccupiedWithActiveTransaction(c) ||
-        c.status === ConnectorStatusEnum.Preparing ||
-        c.status === ConnectorStatusEnum.Charging ||
-        c.status === ConnectorStatusEnum.SuspendedEVSE ||
-        c.status === ConnectorStatusEnum.SuspendedEV ||
-        c.status === ConnectorStatusEnum.Finishing,
-    );
+    const anyInUse =
+      evseHasActiveTransaction ||
+      connectors.some(
+        (c) =>
+          isOccupiedWithActiveTransaction(c) ||
+          c.status === ConnectorStatusEnum.Preparing ||
+          c.status === ConnectorStatusEnum.Charging ||
+          c.status === ConnectorStatusEnum.SuspendedEVSE ||
+          c.status === ConnectorStatusEnum.SuspendedEV ||
+          c.status === ConnectorStatusEnum.Finishing,
+      );
     if (anyInUse) {
       return EvseStatus.CHARGING;
     }

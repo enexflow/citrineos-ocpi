@@ -423,6 +423,20 @@ export type FindSentCdrByTransactionQueryResult = {
   }>
 };
 
+export type GetTransactionEvseQueryVariables = Exact<{
+  id: Scalars['Int']['input'];
+}>;
+
+
+export type GetTransactionEvseQueryResult = {
+  Transactions_by_pk?: {
+    id: number,
+    stationId?: string | null,
+    evseId?: number | null,
+    isActive?: boolean | null
+  } | null
+};
+
 export type FindEndedRoamingTransactionsQueryVariables = Exact<{
   from: Scalars['timestamptz']['input'];
   to: Scalars['timestamptz']['input'];
@@ -488,7 +502,9 @@ export type GetChargingStationByIdQueryResult = {
     locationId: number,
     location?: {
       id: number,
-      ocpiId?: string | null
+      ocpiId?: string | null,
+      ownerTenantPartnerId?: number | null,
+      disableOCPI?: boolean | null
     } | null,
     createdAt: any,
     updatedAt: any,
@@ -802,6 +818,9 @@ export type GetOwnConnectorForTariffBroadcastQueryResult = {
     Evse?: {
       evseTypeId?: number | null,
       ocpiStatus?: string | null,
+      activeTransactions: Array<{
+        id: number
+      }>,
       Connectors: Array<{
         id: number,
         stationId: string,

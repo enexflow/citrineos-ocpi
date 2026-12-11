@@ -56,16 +56,33 @@ jest.mock('@citrineos/ocpi-base', () => {
       Evse: 'Evse',
       Connector: 'Connector',
       ConnectorTariff: 'ConnectorTariff',
+      Transaction: 'Transaction',
     },
-    // stand-in for the real mapping: CHARGING if any connector charges
+    // stand-in for the real mapping: CHARGING if a transaction runs on the
+    // EVSE or any connector charges
     EvseMapper: {
       activeTransactionConnectorIds: jest.fn(() => new Set<number>()),
+      activeTransactionEvseIds: jest.fn(
+        (s: { activeTransactions?: Array<{ evseId?: number | null }> }) =>
+          new Set(s.activeTransactions?.map((t) => t.evseId)),
+      ),
       mapEvseStatusFromConnectors: jest.fn(
-        (connectors: Array<{ status: string }>) =>
+        (
+          connectors: Array<{ status: string }>,
+          _activeTransactionConnectorIds?: unknown,
+          evseHasActiveTransaction = false,
+        ) =>
+          evseHasActiveTransaction ||
           connectors.some((c) => c.status === 'Charging')
             ? 'CHARGING'
             : 'AVAILABLE',
       ),
+    },
+    // no queue needed here: handlers are awaited one by one
+    EvseStatusPushState: class {
+      runExclusive<T>(_key: string, task: () => Promise<T>): Promise<T> {
+        return task();
+      }
     },
     // stand-in for the real one: the linked Tariff's ocpiTariffId
     ConnectorMapper: {
@@ -80,6 +97,7 @@ jest.mock('@citrineos/ocpi-base', () => {
     GET_CHARGING_STATION_BY_ID_QUERY: 'GET_CHARGING_STATION_BY_ID_QUERY',
     GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY:
       'GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY',
+    GET_TRANSACTION_EVSE_QUERY: 'GET_TRANSACTION_EVSE_QUERY',
     LocationsBroadcaster: class {},
     OcpiConfigToken: new TypediToken('ocpi.config'),
     OcpiGraphqlClient: class {},
@@ -92,7 +110,7 @@ jest.mock('@citrineos/ocpi-base', () => {
 });
 
 import type { IDtoEvent, OcpiConfig } from '@citrineos/ocpi-base';
-import { EvseMapper } from '@citrineos/ocpi-base';
+import { EvseMapper, EvseStatusPushState } from '@citrineos/ocpi-base';
 import type { ILogObj } from 'tslog';
 import { Logger } from 'tslog';
 import { LocationsModule } from '../index.js';
@@ -154,6 +172,7 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       new Logger<ILogObj>({ type: 'hidden' }),
       broadcaster as never,
       { request } as never,
+      new EvseStatusPushState(),
     );
   });
 
@@ -325,7 +344,10 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       },
     });
 
-    const row = (ocpiStatus: string | null) => ({
+    const row = (
+      ocpiStatus: string | null,
+      activeTransactions: Array<{ id: number }> = [],
+    ) => ({
       Connectors_by_pk: {
         id: 11,
         evseId: 5,
@@ -336,7 +358,12 @@ describe('LocationsModule EVSE ocpiStatus', () => {
           locationId: 42,
           Location: { ownerTenantPartnerId: null, disableOCPI: false },
         },
-        Evse: { evseTypeId: 1, ocpiStatus, Connectors: [{ id: 11 }] },
+        Evse: {
+          evseTypeId: 1,
+          ocpiStatus,
+          activeTransactions,
+          Connectors: [{ id: 11 }],
+        },
       },
     });
 
@@ -367,6 +394,230 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       expect(
         broadcaster.broadcastPatchConnectorTariffsGireve,
       ).toHaveBeenCalledTimes(1);
+      // no transaction: the Gireve PATCH computes the status without one
+      expect(
+        broadcaster.broadcastPatchConnectorTariffsGireve.mock.calls[0][8],
+      ).toBe(false);
     });
+
+    it('tells the Gireve PATCH a transaction runs on the EVSE', async () => {
+      request.mockResolvedValueOnce(row(null, [{ id: 900 }]));
+
+      await mod.handleConnectorTariffChange(tariffEvent());
+
+      expect(
+        broadcaster.broadcastPatchConnectorTariffsGireve.mock.calls[0][8],
+      ).toBe(true);
+    });
+  });
+
+  // OCPP 2.0.1: the station reports Occupied (not Charging) and sends it
+  // 0.4-0.5 s before TransactionEvent Started; the end of a transaction
+  // changes no connector status
+  describe('EVSE status follows transactions (OCPP 2.0.1)', () => {
+    // DB state read by the handlers: connector 11 of EVSE 5, its transaction
+    let connectorStatus: string;
+    let activeTransactions: Array<{
+      id: number;
+      evseId: number;
+      connectorId: number | null;
+    }>;
+    let location: object;
+    let evse5OcpiStatus: string | null;
+    let transactionRow: object | null;
+
+    const startTransaction = () => {
+      // connectorId stays null when TransactionEvent.evse has no connectorId
+      activeTransactions = [{ id: 900, evseId: 5, connectorId: null }];
+      transactionRow = { id: 900, stationId: 'ST1', evseId: 5, isActive: true };
+    };
+    const endTransaction = () => {
+      activeTransactions = [];
+      transactionRow = {
+        id: 900,
+        stationId: 'ST1',
+        evseId: 5,
+        isActive: false,
+      };
+    };
+
+    const connectorEvent = (isStatusChanged = true) =>
+      makeEvent(
+        'Connector',
+        {
+          id: 11,
+          stationId: 'ST1',
+          evseId: 5,
+          status: connectorStatus,
+          updatedAt: '2026-12-10T13:43:11Z',
+          tenant,
+          disableOCPI: false,
+        },
+        isStatusChanged,
+      );
+    // TransactionNotify INSERT: the whole row
+    const transactionInsert = () =>
+      makeEvent('Transaction', {
+        id: 900,
+        transactionId: 'TX-1',
+        tenantId: 1,
+        stationId: 'ST1',
+        evseId: 5,
+        connectorId: null,
+        isActive: true,
+        updatedAt: '2026-12-10T13:43:11Z',
+        tenant,
+      });
+    // TransactionNotify UPDATE: required fields + changed columns only
+    const transactionUpdate = (changed: object) =>
+      makeEvent('Transaction', {
+        id: 900,
+        transactionId: 'TX-1',
+        tenantId: 1,
+        updatedAt: '2026-12-10T14:01:53Z',
+        tenant,
+        ...changed,
+      });
+
+    const pushed = () =>
+      broadcaster.broadcastPatchEvseStatus.mock.calls.map((c) => c[4]);
+
+    beforeEach(() => {
+      connectorStatus = 'Available';
+      activeTransactions = [];
+      location = {
+        id: 42,
+        ocpiId: 'FR*ZET*P000880',
+        ownerTenantPartnerId: null,
+        disableOCPI: false,
+      };
+      evse5OcpiStatus = null;
+      transactionRow = null;
+      request.mockImplementation(async (query: string) =>
+        query === 'GET_TRANSACTION_EVSE_QUERY'
+          ? { Transactions_by_pk: transactionRow }
+          : {
+              ChargingStations: [
+                {
+                  ...station(evse5OcpiStatus),
+                  location,
+                  connectors: [
+                    { id: 11, evseId: 5, status: connectorStatus },
+                    { id: 21, evseId: 6, status: 'Available' },
+                  ],
+                  activeTransactions,
+                },
+              ],
+            },
+      );
+    });
+
+    it('Occupied then Started: CHARGING once the transaction starts', async () => {
+      connectorStatus = 'Occupied';
+      await mod.handleConnectorUpdate(connectorEvent());
+      startTransaction();
+      await mod.handleTransactionChange(transactionInsert());
+
+      // AVAILABLE was already sent before the plug-in: the broadcaster drops it
+      expect(pushed()).toEqual(['AVAILABLE', 'CHARGING']);
+      const [t, evse, , locationOcpiId] =
+        broadcaster.broadcastPatchEvseStatus.mock.calls[1];
+      expect(t).toBe(tenant);
+      expect(evse).toMatchObject({ id: 5, stationId: 'ST1', evseTypeId: 1 });
+      expect(locationOcpiId).toBe('FR*ZET*P000880');
+    });
+
+    it('Started then Occupied: CHARGING from the start, kept on Occupied', async () => {
+      startTransaction();
+      await mod.handleTransactionChange(transactionInsert());
+      connectorStatus = 'Occupied';
+      await mod.handleConnectorUpdate(connectorEvent());
+
+      // the second CHARGING is dropped by the broadcaster (same as last sent)
+      expect(pushed()).toEqual(['CHARGING', 'CHARGING']);
+    });
+
+    it('Ended with the cable still plugged: AVAILABLE', async () => {
+      connectorStatus = 'Occupied';
+      endTransaction();
+
+      await mod.handleTransactionChange(transactionUpdate({ isActive: false }));
+
+      expect(request).toHaveBeenCalledWith('GET_TRANSACTION_EVSE_QUERY', {
+        id: 900,
+      });
+      expect(pushed()).toEqual(['AVAILABLE']);
+    });
+
+    it('unplugged after the end: AVAILABLE', async () => {
+      connectorStatus = 'Available';
+
+      await mod.handleConnectorUpdate(connectorEvent());
+
+      expect(pushed()).toEqual(['AVAILABLE']);
+    });
+
+    it('recomputes on a connector update without a status change (15 min TriggerMessage)', async () => {
+      connectorStatus = 'Occupied';
+      startTransaction();
+
+      await mod.handleConnectorUpdate(connectorEvent(false));
+
+      expect(pushed()).toEqual(['CHARGING']);
+    });
+
+    it('recomputes when a later TransactionEvent sets the EVSE', async () => {
+      startTransaction();
+
+      await mod.handleTransactionChange(transactionUpdate({ evseId: 5 }));
+
+      expect(pushed()).toEqual(['CHARGING']);
+    });
+
+    it('ignores transaction updates that neither start, end nor move it', async () => {
+      await mod.handleTransactionChange(
+        transactionUpdate({ totalKwh: 3.2, chargingState: 'Charging' }),
+      );
+
+      expect(request).not.toHaveBeenCalled();
+      expect(pushed()).toEqual([]);
+    });
+
+    it('does not PATCH for a transaction without an EVSE', async () => {
+      transactionRow = {
+        id: 900,
+        stationId: 'ST1',
+        evseId: null,
+        isActive: true,
+      };
+
+      await mod.handleTransactionChange(transactionInsert());
+
+      expect(pushed()).toEqual([]);
+    });
+
+    it.each([
+      ['partner-owned', { ownerTenantPartnerId: 7, disableOCPI: false }],
+      ['OCPI-disabled', { ownerTenantPartnerId: null, disableOCPI: true }],
+    ])('does not PATCH on a %s location', async (_label, flags) => {
+      location = { id: 42, ocpiId: 'FR*ZET*P000880', ...flags };
+      startTransaction();
+
+      await mod.handleTransactionChange(transactionInsert());
+
+      expect(pushed()).toEqual([]);
+    });
+
+    it.each(['REMOVED', 'PLANNED'])(
+      'does not PATCH a transaction status over an EVSE with ocpiStatus %s',
+      async (ocpiStatus) => {
+        evse5OcpiStatus = ocpiStatus;
+        startTransaction();
+
+        await mod.handleTransactionChange(transactionInsert());
+
+        expect(pushed()).toEqual([]);
+      },
+    );
   });
 });

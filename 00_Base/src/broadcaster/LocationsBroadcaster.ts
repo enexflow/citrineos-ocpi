@@ -29,9 +29,11 @@ import {
   LocationMapper,
 } from '../mapper/index.js';
 import { OcpiEmptyResponseSchema } from '../model/OcpiEmptyResponse.js';
+import { OcpiResponseStatusCode } from '../model/OcpiResponse.js';
 import type { EvseStatus } from '../model/EvseStatus.js';
 import { isGirevePartner } from '../util/helpers.js';
 import type { BroadcastParams } from '../trigger/BaseClientApi.js';
+import { EvseStatusPushState } from '../services/EvseStatusPushState.js';
 
 @Service()
 export class LocationsBroadcaster extends BaseBroadcaster {
@@ -39,6 +41,7 @@ export class LocationsBroadcaster extends BaseBroadcaster {
     readonly logger: Logger<ILogObj>,
     readonly credentialsService: CredentialsService,
     readonly locationsClientApi: LocationsClientApi,
+    readonly evseStatusPushState: EvseStatusPushState,
   ) {
     super();
   }
@@ -121,16 +124,27 @@ export class LocationsBroadcaster extends BaseBroadcaster {
     evseDto: EvseDto,
     lastUpdated: Date,
     locationOcpiId: string,
-    EvseStatus: EvseStatus,
+    status: EvseStatus,
   ): Promise<void> {
     if (!locationOcpiId) throw new Error('Location ID missing in EVSE data');
     const path = `/${tenant.countryCode}/${tenant.partyId}/${locationOcpiId}/${UID_FORMAT(evseDto.stationId!, evseDto.evseTypeId!)}`;
-    await this.broadcastEvse(
+    // Gireve allows one request per minute per EVSE (2914 TOO_MANY_REQUESTS)
+    if (this.evseStatusPushState.isAlreadySent(path, status)) {
+      this.logger.debug(
+        `EVSE status ${status} already sent for ${path}, no PATCH`,
+      );
+      return;
+    }
+    const acknowledged = await this.broadcastEvse(
       tenant,
-      { status: EvseStatus, last_updated: new Date(lastUpdated) },
+      { status, last_updated: new Date(lastUpdated) },
       HttpMethod.Patch,
       path,
     );
+    // a rejected PATCH (e.g. 2914) is not retried: forget it so the next
+    // recompute sends it again
+    if (acknowledged) this.evseStatusPushState.recordSent(path, status);
+    else this.evseStatusPushState.forget(path);
   }
 
   async broadcastPatchConnectorTariffs(
@@ -161,9 +175,15 @@ export class LocationsBroadcaster extends BaseBroadcaster {
     changedConnectorId: number,
     tariffIds: string[],
     lastUpdated: Date,
+    evseHasActiveTransaction = false,
   ): Promise<void> {
     const path = `/${tenant.countryCode}/${tenant.partyId}/${locationId}/${UID_FORMAT(stationId, evseId)}`;
-    const status = EvseMapper.mapEvseStatusFromConnectors(evseConnectors);
+    // Gireve wants the EVSE status in this PATCH: it must not bring a charging EVSE back to AVAILABLE
+    const status = EvseMapper.mapEvseStatusFromConnectors(
+      evseConnectors,
+      undefined,
+      evseHasActiveTransaction,
+    );
     const connectors = evseConnectors
       .map((c) => {
         const mapped = ConnectorMapper.fromGraphql(c);
@@ -198,9 +218,9 @@ export class LocationsBroadcaster extends BaseBroadcaster {
     partnerFilter?: BroadcastParams<
       typeof OcpiEmptyResponseSchema
     >['partnerFilter'],
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
-      await this.locationsClientApi.broadcastToClients({
+      const responses = await this.locationsClientApi.broadcastToClients({
         cpoCountryCode: tenant.countryCode!,
         cpoPartyId: tenant.partyId!,
         moduleId: ModuleId.Locations,
@@ -211,8 +231,15 @@ export class LocationsBroadcaster extends BaseBroadcaster {
         path: path,
         partnerFilter,
       });
+      // true when every partner that answered acknowledged with 1000
+      return responses.every(
+        (r) =>
+          (r as { status_code?: unknown } | undefined)?.status_code ===
+          OcpiResponseStatusCode.GenericSuccessCode,
+      );
     } catch (e) {
       this.logger.error(`broadcast${method}Evse failed for ${path}`, e);
+      return false;
     }
   }
 
