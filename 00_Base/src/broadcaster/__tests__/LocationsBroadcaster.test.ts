@@ -293,9 +293,6 @@ describe('LocationsBroadcaster', () => {
     const connectorB = { id: 10, evseId: 3, ocpiId: null } as any;
 
     beforeEach(() => {
-      (EvseMapper.mapEvseStatusFromConnectors as jest.Mock).mockReturnValue(
-        'AVAILABLE',
-      );
       (ConnectorMapper.fromGraphql as jest.Mock).mockImplementation(
         (c: any) => ({
           id: String(c.id),
@@ -314,6 +311,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       const arg = callArg();
@@ -328,7 +326,7 @@ describe('LocationsBroadcaster', () => {
       expect(arg.body.connectors).toHaveLength(2);
     });
 
-    it('computes the EVSE status with its active transaction', async () => {
+    it('sends the EVSE status it is given, not one from the connectors only', async () => {
       await broadcaster.broadcastPatchConnectorTariffsGireve(
         tenant,
         'LOC1',
@@ -338,14 +336,11 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
-        true,
+        'BLOCKED' as any,
       );
 
-      expect(EvseMapper.mapEvseStatusFromConnectors).toHaveBeenCalledWith(
-        [connectorA, connectorB],
-        undefined,
-        true,
-      );
+      expect(callArg().body.status).toBe('BLOCKED');
+      expect(EvseMapper.mapEvseStatusFromConnectors).not.toHaveBeenCalled();
     });
 
     it('attaches the new tariff_ids to the changed connector only', async () => {
@@ -358,6 +353,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       const connectors = callArg().body.connectors;
@@ -383,6 +379,7 @@ describe('LocationsBroadcaster', () => {
         10,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       expect(callArg().body.connectors[0].id).toBe('10');
@@ -402,6 +399,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       expect(callArg().body.connectors).toHaveLength(1);
@@ -417,6 +415,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       const filter = callArg().partnerFilter!;
@@ -432,9 +431,6 @@ describe('LocationsBroadcaster', () => {
     const lastUpdated = new Date('2026-01-01T10:00:00Z');
 
     beforeEach(() => {
-      (EvseMapper.mapEvseStatusFromConnectors as jest.Mock).mockReturnValue(
-        'AVAILABLE',
-      );
       (ConnectorMapper.fromGraphql as jest.Mock).mockReturnValue({ id: '9' });
     });
 
@@ -457,6 +453,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       const standardFilter = callArg(0).partnerFilter!;

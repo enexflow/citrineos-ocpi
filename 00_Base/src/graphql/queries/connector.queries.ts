@@ -266,9 +266,6 @@ export const GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY = gql`
       Evse {
         evseTypeId
         ocpiStatus
-        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
-          id
-        }
         Connectors(order_by: { connectorId: asc }) {
           id
           stationId

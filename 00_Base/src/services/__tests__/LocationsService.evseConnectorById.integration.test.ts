@@ -22,6 +22,7 @@ import { startOcpiTestStack } from '../../../../Tests/helpers/setupOcpiTestStack
 import type { OcpiTestStack } from '../../../../Tests/helpers/setupOcpiTestStack';
 import { OcpiGraphqlClient } from '../../graphql/OcpiGraphqlClient';
 import { LocationsService } from '../LocationsService';
+import { EvseActivityService } from '../EvseActivityService';
 import { OcpiHeaders } from '../../model/OcpiHeaders';
 import { OcpiResponseStatusCode } from '../../model/OcpiResponse';
 import { EvseStatus } from '../../model/EvseStatus';
@@ -52,6 +53,7 @@ describe('LocationsService.getEvseById / getConnectorById', () => {
       client,
       {} as never,
       {} as never,
+      new EvseActivityService(logger as never, client),
     );
   }, 600_000);
 
@@ -200,6 +202,93 @@ describe('LocationsService.getEvseById / getConnectorById', () => {
       expect(res.status_code).toBe(
         OcpiResponseStatusCode.ClientUnknownLocation,
       );
+    });
+  });
+
+  // Gireve pulls (GET /locations...): OCPP 2.0.1 reports Occupied whether a
+  // car charges, waits for its transaction, or stays plugged in after it
+  describe('EVSE status of an OCPP 2.0.1 charge', () => {
+    // StatusNotifications holds the OCPP numbers: evse 1, connector 11
+    const OCPP_CONNECTOR_ID = 11;
+
+    const setConnector = (id: number, status: string) =>
+      stack.sequelize.query(
+        `UPDATE "Connectors" SET status = '${status}', "evseTypeConnectorId" = ${OCPP_CONNECTOR_ID}
+         WHERE id = ${id}`,
+      );
+    let transactionSeq = 0;
+    const transaction = (isActive: boolean, endTime: string | null) =>
+      stack.sequelize.query(
+        `INSERT INTO "Transactions"
+           ("tenantId", "stationId", "transactionId", "evseId", "isActive",
+            "startTime", "endTime", "createdAt", "updatedAt")
+         SELECT "tenantId", '${STATION_ID}', 'TX-${++transactionSeq}', ${EVSE_DB_ID}, ${isActive},
+                '2026-12-10T13:43:11Z', ${endTime ? `'${endTime}'` : 'NULL'}, now(), now()
+         FROM "Evses" WHERE id = ${EVSE_DB_ID}`,
+      );
+    const statusNotification = (status: string, timestamp: string) =>
+      stack.sequelize.query(
+        `INSERT INTO "StatusNotifications"
+           ("tenantId", "stationId", "evseId", "connectorId", "connectorStatus",
+            timestamp, "createdAt", "updatedAt")
+         SELECT "tenantId", '${STATION_ID}', ${EVSE_TYPE_ID}, ${OCPP_CONNECTOR_ID}, '${status}',
+                '${timestamp}', now(), now()
+         FROM "Evses" WHERE id = ${EVSE_DB_ID}`,
+      );
+    const evseStatus = async () =>
+      (await service.getEvseById(locationId, STATION_ID, EVSE_TYPE_ID, headers))
+        .data?.status;
+
+    beforeEach(async () => {
+      await stack.cleanup(['StatusNotifications', 'Transactions']);
+      // LocationMapper.fromGraphql (GET /locations/:id) needs coordinates
+      await stack.sequelize.query(
+        `UPDATE "Locations" SET coordinates = ST_GeomFromText('POINT(4.75 47.0)', 4326)
+         WHERE id = ${locationId}`,
+      );
+      // one connector in use, the other idle
+      await setConnector(CHARGING_CONNECTOR_ID, 'Available');
+      await setConnector(REAL_CONNECTOR_ID, 'Occupied');
+      await statusNotification('Available', '2026-12-10T13:00:00Z');
+      await statusNotification('Occupied', '2026-12-10T13:43:11Z');
+    });
+
+    it('CHARGING while the transaction runs (Occupied, no Charging status)', async () => {
+      await transaction(true, null);
+
+      expect(await evseStatus()).toBe(EvseStatus.CHARGING);
+    });
+
+    it('BLOCKED once it ended with the cable still plugged in', async () => {
+      await transaction(false, '2026-12-10T14:30:00Z');
+      // the 15 min TriggerMessage keeps reporting Occupied
+      await statusNotification('Occupied', '2026-12-10T14:45:00Z');
+
+      expect(await evseStatus()).toBe(EvseStatus.BLOCKED);
+      // the location itself carries the same EVSE status
+      const location = await service.getLocationById(locationId, headers);
+      expect(location.data?.evses?.[0]?.status).toBe(EvseStatus.BLOCKED);
+    });
+
+    it('AVAILABLE for a car plugged in after an unplug, transaction not started yet', async () => {
+      await transaction(false, '2026-12-10T12:00:00Z');
+
+      expect(await evseStatus()).toBe(EvseStatus.AVAILABLE);
+    });
+
+    it('AVAILABLE once unplugged', async () => {
+      await transaction(false, '2026-12-10T14:30:00Z');
+      await setConnector(REAL_CONNECTOR_ID, 'Available');
+      await statusNotification('Available', '2026-12-10T14:50:00Z');
+
+      expect(await evseStatus()).toBe(EvseStatus.AVAILABLE);
+    });
+
+    it('a transaction the station never closed does not pin an idle EVSE to CHARGING', async () => {
+      await transaction(true, null);
+      await setConnector(REAL_CONNECTOR_ID, 'Available');
+
+      expect(await evseStatus()).toBe(EvseStatus.AVAILABLE);
     });
   });
 });
