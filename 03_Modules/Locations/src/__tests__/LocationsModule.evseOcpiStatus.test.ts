@@ -408,7 +408,11 @@ describe('LocationsModule EVSE ocpiStatus', () => {
     });
     const gireveCalls = () =>
       broadcaster.broadcastPatchConnectorTariffsGireve.mock.calls;
+    // the Gireve PATCH of an EVSE leaves after this delay
+    const afterBatchDelay = () => jest.advanceTimersByTimeAsync(5_000);
+
     beforeEach(() => {
+      jest.useFakeTimers();
       evse5OcpiStatus = null;
       tariffOf = { 11: 'T1', 12: 'T1', 21: 'T1' };
       stations = [station(null)];
@@ -426,6 +430,7 @@ describe('LocationsModule EVSE ocpiStatus', () => {
         evse5OcpiStatus = ocpiStatus;
 
         await mod.handleConnectorTariffChange(tariffEvent());
+        await afterBatchDelay();
 
         expect(
           broadcaster.broadcastPatchConnectorTariffs,
@@ -436,13 +441,17 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       },
     );
 
-    it('PATCHes the connector, and Gireve the EVSE with all its connectors', async () => {
-      const before = Date.now();
+    it('PATCHes the connector at once, and Gireve the EVSE after the delay', async () => {
       await mod.handleConnectorTariffChange(tariffEvent());
 
       expect(broadcaster.broadcastPatchConnectorTariffs).toHaveBeenCalledTimes(
         1,
       );
+      expect(gireveCalls()).toHaveLength(0);
+
+      const before = Date.now();
+      await afterBatchDelay();
+
       expect(gireveCalls()).toHaveLength(1);
       const [, locationId, stationId, evseTypeId, connectors, , tariffIds] =
         gireveCalls()[0];
@@ -455,6 +464,51 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       expect(gireveCalls()[0][7].getTime()).toBeGreaterThanOrEqual(before);
     });
 
+    it('a bulk change on the connectors of an EVSE gives one Gireve PATCH, read when it leaves', async () => {
+      // events of a bulk change, a second apart
+      await mod.handleConnectorTariffChange(tariffEvent(11));
+      await jest.advanceTimersByTimeAsync(1_000);
+      tariffOf[11] = 'T2';
+      await mod.handleConnectorTariffChange(tariffEvent(11));
+      await jest.advanceTimersByTimeAsync(1_000);
+      tariffOf[12] = 'T2';
+      await mod.handleConnectorTariffChange(tariffEvent(12));
+      await afterBatchDelay();
+
+      expect(broadcaster.broadcastPatchConnectorTariffs).toHaveBeenCalledTimes(
+        3,
+      );
+      expect(gireveCalls()).toHaveLength(1);
+      // every connector with its tariffs as they are now
+      expect(gireveCalls()[0][4]).toEqual([
+        expect.objectContaining({
+          id: 11,
+          tariffs: [{ Tariff: { ocpiTariffId: 'T2' } }],
+        }),
+        expect.objectContaining({
+          id: 12,
+          tariffs: [{ Tariff: { ocpiTariffId: 'T2' } }],
+        }),
+      ]);
+    });
+
+    it('one Gireve PATCH per EVSE', async () => {
+      await mod.handleConnectorTariffChange(tariffEvent(11));
+      await mod.handleConnectorTariffChange(tariffEvent(21));
+      await afterBatchDelay();
+
+      expect(gireveCalls().map((c) => c[3])).toEqual([1, 2]);
+    });
+
+    it('a change after the PATCH left gives another one', async () => {
+      await mod.handleConnectorTariffChange(tariffEvent());
+      await afterBatchDelay();
+      await mod.handleConnectorTariffChange(tariffEvent());
+      await afterBatchDelay();
+
+      expect(gireveCalls()).toHaveLength(2);
+    });
+
     it('sends Gireve the BLOCKED status of a car still plugged in after its charge', async () => {
       stations = [
         {
@@ -465,14 +519,27 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       blocked({ ids: [11] });
 
       await mod.handleConnectorTariffChange(tariffEvent());
+      await afterBatchDelay();
 
       expect(gireveCalls()[0][8]).toBe('BLOCKED');
+    });
+
+    it('skips the Gireve PATCH if the EVSE was hidden (REMOVED) in the meantime', async () => {
+      await mod.handleConnectorTariffChange(tariffEvent());
+      evse5OcpiStatus = 'REMOVED';
+      await afterBatchDelay();
+
+      expect(broadcaster.broadcastPatchConnectorTariffs).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(gireveCalls()).toHaveLength(0);
     });
 
     it('skips only the Gireve PATCH when the EVSE status cannot be computed', async () => {
       stations = [];
 
       await mod.handleConnectorTariffChange(tariffEvent());
+      await afterBatchDelay();
 
       expect(broadcaster.broadcastPatchConnectorTariffs).toHaveBeenCalledTimes(
         1,
@@ -507,17 +574,14 @@ describe('LocationsModule EVSE ocpiStatus', () => {
           true,
         ),
       );
-      const tariffChange = mod.handleConnectorTariffChange(tariffEvent());
-      await new Promise((r) => setImmediate(r));
+      await mod.handleConnectorTariffChange(tariffEvent());
+      await afterBatchDelay();
 
-      // the connector PATCH has left; the Gireve one waits in the queue
-      expect(broadcaster.broadcastPatchConnectorTariffs).toHaveBeenCalledTimes(
-        1,
-      );
       expect(gireveCalls()).toHaveLength(0);
 
       releaseRead();
-      await Promise.all([statusPush, tariffChange]);
+      await statusPush;
+      await jest.advanceTimersByTimeAsync(0);
 
       expect(broadcaster.broadcastPatchEvseStatus).toHaveBeenCalledTimes(1);
       expect(gireveCalls()).toHaveLength(1);

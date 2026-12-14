@@ -13,7 +13,7 @@ import type { EvseStatus } from '../model/EvseStatus.js';
  *  - a queue per key (a station), so a later event reads the DB after the
  *    earlier one has pushed;
  *  - one pending timer per key, for a recompute due later (BLOCKED after the
- *    plug-in delay, retry of a rejected PATCH).
+ *    plug-in delay, retry of a rejected PATCH, batched Gireve tariff PATCH).
  */
 @Service()
 export class EvseStatusPushState {
