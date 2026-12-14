@@ -8,9 +8,12 @@ import { Service } from 'typedi';
 import { ConnectorStatusEnum } from '@zetra/citrineos-base';
 import { OcpiGraphqlClient } from '../graphql/OcpiGraphqlClient.js';
 import { GET_CONNECTOR_RECENT_STATUSES_QUERY } from '../graphql/queries/statusNotification.queries.js';
+import { GET_EVSE_LAST_ENDED_TRANSACTION_QUERY } from '../graphql/queries/transaction.queries.js';
 import type {
   GetConnectorRecentStatusesQueryResult,
   GetConnectorRecentStatusesQueryVariables,
+  GetEvseLastEndedTransactionQueryResult,
+  GetEvseLastEndedTransactionQueryVariables,
 } from '../graphql/operations.js';
 import { EvseMapper } from '../mapper/LocationMapper.js';
 
@@ -18,7 +21,8 @@ import { EvseMapper } from '../mapper/LocationMapper.js';
  * A car Occupied without a transaction for this long is BLOCKED. Shorter, it
  * is about to start charging (95% of 2.0.1 charges start within a minute of
  * the plug-in, prod dump 2026-11-23): AVAILABLE then CHARGING is one PATCH,
- * BLOCKED then CHARGING seconds apart would get a Gireve 2914.
+ * BLOCKED then CHARGING seconds apart would get a Gireve 2914. A car whose
+ * charge ended since its plug-in is BLOCKED at once, whatever the time.
  */
 export const PLUGGED_IN_BLOCKED_AFTER_MS = 2 * 60_000;
 
@@ -49,6 +53,22 @@ export type StationActivityInput = {
 
 type OccupiedConnector = { id: number; evseTypeConnectorId: number };
 
+type Candidate = {
+  stationId: string;
+  /** Evses.id, as Transactions.evseId */
+  evseId: number;
+  /** OCPP evse number, as StatusNotifications.evseId */
+  evseTypeId: number;
+  connector: OccupiedConnector;
+};
+
+type PluggedIn = {
+  /** our receive time of the plug-in (epoch ms), compared with now */
+  at: number;
+  /** the station's time of the plug-in (epoch ms), compared with endTime */
+  stationAt: number;
+};
+
 export type BlockedConnectors = {
   /** DB ids of the connectors that are BLOCKED now */
   ids: Set<number>;
@@ -59,8 +79,9 @@ export type BlockedConnectors = {
 /**
  * OCPP 2.0.1 reports Occupied whether a car charges, waits for its transaction
  * to start, or stays plugged in after its charge. Without a transaction, a car
- * there for more than PLUGGED_IN_BLOCKED_AFTER_MS is BLOCKED for partners: the
- * time it arrived comes from the station history.
+ * there for more than PLUGGED_IN_BLOCKED_AFTER_MS, or whose charge ended since
+ * it was plugged in, is BLOCKED for partners: the time it arrived comes from
+ * the station history.
  */
 @Service()
 export class EvseActivityService {
@@ -78,21 +99,25 @@ export class EvseActivityService {
   }
 
   /**
-   * Connectors Occupied, on an EVSE without an active transaction, with no
-   * other status for more than PLUGGED_IN_BLOCKED_AFTER_MS: a car still
-   * plugged in after its charge, or one whose transaction never started.
+   * Connectors Occupied, on an EVSE without an active transaction, either
+   * with no other status for more than PLUGGED_IN_BLOCKED_AFTER_MS (a car
+   * still plugged in after its charge, or one whose transaction never
+   * started), or with a transaction on the EVSE that ended since the plug-in
+   * (a short charge: the car is not about to start one).
    *
-   * Only those connectors cost a lookup in the status history: a handful at
-   * any time, whatever the size of the request.
+   * Only those connectors cost a lookup in the status history, and only the
+   * ones plugged in for less than the delay a second one for the last
+   * transaction: a handful at any time, whatever the size of the request.
    */
   async findBlockedConnectors(
     stations: StationActivityInput[],
     now: Date = new Date(),
   ): Promise<BlockedConnectors> {
-    const candidates = stations.flatMap((station) => {
+    const candidates: Candidate[] = stations.flatMap((station) => {
       const activeEvseIds = EvseMapper.activeTransactionEvseIds(station);
       return (station.evses ?? []).flatMap((evse) => {
         if (evse.id == null || evse.evseTypeId == null) return [];
+        const evseId = evse.id;
         if (activeEvseIds.has(evse.id)) return [];
         return (evse.connectors ?? [])
           .filter(
@@ -103,24 +128,36 @@ export class EvseActivityService {
           )
           .map((connector) => ({
             stationId: station.id,
+            evseId,
             evseTypeId: evse.evseTypeId!,
             connector,
           }));
       });
     });
 
-    const pluggedInSince = await Promise.all(
+    const pluggedIn = await Promise.all(
       candidates.map((c) => this.pluggedInSince(c)),
     );
     const blockedBefore = now.getTime() - PLUGGED_IN_BLOCKED_AFTER_MS;
     const ids = new Set<number>();
-    let recheckAt: number | undefined;
-    candidates.forEach((c, i) => {
-      const since = pluggedInSince[i];
+    const recent: Array<{ candidate: Candidate; since: PluggedIn }> = [];
+    candidates.forEach((candidate, i) => {
+      const since = pluggedIn[i];
       if (since == null) return;
-      if (since <= blockedBefore) ids.add(c.connector.id);
+      if (since.at <= blockedBefore) ids.add(candidate.connector.id);
+      else recent.push({ candidate, since });
+    });
+
+    const charged = await Promise.all(
+      recent.map(({ candidate, since }) =>
+        this.chargedSince(candidate, since.stationAt),
+      ),
+    );
+    let recheckAt: number | undefined;
+    recent.forEach(({ candidate, since }, i) => {
+      if (charged[i]) ids.add(candidate.connector.id);
       else {
-        const at = since + PLUGGED_IN_BLOCKED_AFTER_MS;
+        const at = since.at + PLUGGED_IN_BLOCKED_AFTER_MS;
         recheckAt = Math.min(recheckAt ?? at, at);
       }
     });
@@ -131,15 +168,14 @@ export class EvseActivityService {
   }
 
   /**
-   * When the connector's current run of Occupied reports started (epoch ms),
-   * or undefined when the history does not show it Occupied (not BLOCKED, as
-   * before this check existed).
+   * When the connector's current run of Occupied reports started, by our
+   * clock and by the station's (ours when it gave none), or undefined when
+   * the history does not show it Occupied (not BLOCKED, as before this check
+   * existed).
    */
-  private async pluggedInSince(candidate: {
-    stationId: string;
-    evseTypeId: number;
-    connector: OccupiedConnector;
-  }): Promise<number | undefined> {
+  private async pluggedInSince(
+    candidate: Candidate,
+  ): Promise<PluggedIn | undefined> {
     const { stationId, evseTypeId, connector } = candidate;
     try {
       const history = await this.ocpiGraphqlClient.request<
@@ -152,18 +188,53 @@ export class EvseActivityService {
         connectorId: connector.evseTypeConnectorId,
         limit: STATUS_HISTORY_LIMIT,
       });
-      let since: number | undefined;
+      let first: (typeof history.StatusNotifications)[number] | undefined;
       for (const report of history.StatusNotifications) {
         if (report.connectorStatus !== ConnectorStatusEnum.Occupied) break;
-        since = new Date(report.createdAt as string).getTime();
+        first = report;
       }
-      return since != null && !Number.isNaN(since) ? since : undefined;
+      if (!first) return undefined;
+      const at = new Date(first.createdAt as string).getTime();
+      if (Number.isNaN(at)) return undefined;
+      const stationAt =
+        first.timestamp != null
+          ? new Date(first.timestamp as string).getTime()
+          : NaN;
+      return { at, stationAt: Number.isNaN(stationAt) ? at : stationAt };
     } catch (e) {
       this.logger.warn(
         `Cannot tell since when connector ${stationId}::${evseTypeId}::${connector.evseTypeConnectorId} is plugged in: not BLOCKED`,
         e,
       );
       return undefined;
+    }
+  }
+
+  /**
+   * Whether a transaction on the EVSE ended at or after the plug-in: the car
+   * charged and stays plugged in. Both times are the station's. False when
+   * the lookup fails: the 2-minute rule still applies.
+   */
+  private async chargedSince(
+    candidate: Candidate,
+    pluggedInAt: number,
+  ): Promise<boolean> {
+    const { stationId, evseId, evseTypeId } = candidate;
+    try {
+      const result = await this.ocpiGraphqlClient.request<
+        GetEvseLastEndedTransactionQueryResult,
+        GetEvseLastEndedTransactionQueryVariables
+      >(GET_EVSE_LAST_ENDED_TRANSACTION_QUERY, { stationId, evseId });
+      const endTime = result.Transactions[0]?.endTime;
+      if (endTime == null) return false;
+      const endedAt = new Date(endTime as string).getTime();
+      return !Number.isNaN(endedAt) && endedAt >= pluggedInAt;
+    } catch (e) {
+      this.logger.warn(
+        `Cannot tell whether a charge ended on EVSE ${stationId}::${evseTypeId} since its plug-in: BLOCKED after the delay only`,
+        e,
+      );
+      return false;
     }
   }
 }

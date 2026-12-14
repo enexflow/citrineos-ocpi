@@ -435,7 +435,20 @@ export type GetConnectorRecentStatusesQueryResult = {
   StatusNotifications: Array<{
     connectorStatus?: string | null,
     createdAt: any,
+    timestamp?: any | null,
   }>,
+};
+
+export type GetEvseLastEndedTransactionQueryVariables = Exact<{
+  stationId: Scalars['String']['input'];
+  evseId: Scalars['Int']['input'];
+}>;
+
+
+export type GetEvseLastEndedTransactionQueryResult = {
+  Transactions: Array<{
+    endTime?: any | null
+  }>
 };
 
 export type GetTransactionEvseQueryVariables = Exact<{
