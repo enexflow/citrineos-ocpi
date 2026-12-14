@@ -61,6 +61,7 @@ jest.mock('../../util/helpers', () => ({
 }));
 
 import { LocationsBroadcaster } from '../LocationsBroadcaster.js';
+import { EvseStatusPushState } from '../../services/EvseStatusPushState.js';
 import { ModuleId } from '../../model/ModuleId.js';
 import { InterfaceRole } from '../../model/InterfaceRole.js';
 import { HttpMethod } from '@zetra/citrineos-base';
@@ -100,6 +101,7 @@ describe('LocationsBroadcaster', () => {
       mockLogger,
       {} as any, // credentialsService — unused by these methods
       mockLocationsClientApi as any,
+      new EvseStatusPushState(),
     );
   });
 
@@ -134,8 +136,7 @@ describe('LocationsBroadcaster', () => {
       );
     });
 
-    // No partnerFilter => every eligible partner gets the status patch.
-    it('applies no partner filter, so all partners receive it', async () => {
+    it('sends to every partner that does not hold the status yet, Gireve or not', async () => {
       await broadcaster.broadcastPatchEvseStatus(
         tenant,
         evseDto,
@@ -144,7 +145,9 @@ describe('LocationsBroadcaster', () => {
         'CHARGING' as any,
       );
 
-      expect(callArg().partnerFilter).toBeUndefined();
+      const filter = callArg().partnerFilter!;
+      expect(filter(GIREVE_PARTNER)).toBe(true);
+      expect(filter(NORMAL_PARTNER)).toBe(true);
     });
 
     it('throws when the location id is empty', async () => {
@@ -173,8 +176,161 @@ describe('LocationsBroadcaster', () => {
           locationOcpiId,
           'AVAILABLE' as any,
         ),
-      ).resolves.toBeUndefined();
+      ).resolves.toBe(false);
       expect(mockLogger.error).toHaveBeenCalled();
+    });
+
+    // Gireve allows one request per minute per EVSE (2914 TOO_MANY_REQUESTS)
+    describe('no PATCH to a partner that holds the status already', () => {
+      const send = (status: string, evse = evseDto) =>
+        broadcaster.broadcastPatchEvseStatus(
+          tenant,
+          evse,
+          lastUpdated,
+          locationOcpiId,
+          status as any,
+        );
+      type Answer = { status_code: number } | Error;
+
+      /**
+       * broadcastToClients over Gireve and another partner, as BaseClientApi
+       * runs it: partnerFilter, then each partner's answer (an Error is a
+       * failed request, left out of the responses).
+       */
+      const partners = (
+        answer: (partner: { id: number }, call: number) => Answer = () => ({
+          status_code: 1000,
+        }),
+      ) => {
+        let call = 0;
+        mockLocationsClientApi.broadcastToClients.mockImplementation(
+          async (params: any) => {
+            const responses: unknown[] = [];
+            for (const partner of [GIREVE_PARTNER, NORMAL_PARTNER]) {
+              if (params.partnerFilter && !params.partnerFilter(partner))
+                continue;
+              const a = answer(partner, call);
+              if (a instanceof Error) {
+                params.onRequestFailed?.(partner);
+                continue;
+              }
+              responses.push(a);
+              params.onRequestSucceeded?.(partner, a);
+            }
+            call++;
+            return responses;
+          },
+        );
+      };
+      it('reaches each partner once per status change', async () => {
+        const reached: string[] = [];
+        partners((partner) => {
+          reached.push(`${partner.id}`);
+          return { status_code: 1000 };
+        });
+
+        await send('AVAILABLE');
+        await send('AVAILABLE');
+        await send('CHARGING');
+        await send('CHARGING');
+        await send('AVAILABLE');
+
+        expect(reached).toEqual(['7', '1', '7', '1', '7', '1']);
+      });
+
+      it('keeps one last status per EVSE', async () => {
+        const reached: string[] = [];
+        partners((partner) => {
+          reached.push(`${partner.id}`);
+          return { status_code: 1000 };
+        });
+
+        await send('CHARGING');
+        await send('CHARGING', { stationId: 'ST1', evseTypeId: 4 } as any);
+
+        expect(reached).toEqual(['7', '1', '7', '1']);
+      });
+
+      it('sends again only to the partner that refused (2914), not to the one up to date', async () => {
+        const reached: string[] = [];
+        partners((partner, call) => {
+          reached.push(`${call}:${partner.id}`);
+          return partner.id === GIREVE_PARTNER.id && call === 0
+            ? { status_code: 2914 }
+            : { status_code: 1000 };
+        });
+
+        expect(await send('CHARGING')).toBe(false);
+        expect(await send('CHARGING')).toBe(true);
+        await send('CHARGING');
+
+        expect(reached).toEqual(['0:7', '0:1', '1:7']);
+      });
+
+      it('sends again only to the partner whose request failed', async () => {
+        const reached: string[] = [];
+        partners((partner, call) => {
+          reached.push(`${call}:${partner.id}`);
+          return partner.id === NORMAL_PARTNER.id && call === 0
+            ? new Error('ECONNRESET')
+            : { status_code: 1000 };
+        });
+
+        expect(await send('BLOCKED')).toBe(false);
+        expect(await send('BLOCKED')).toBe(true);
+
+        expect(reached).toEqual(['0:7', '0:1', '1:1']);
+      });
+
+      it('sends again to everyone when the broadcast itself failed', async () => {
+        const reached: string[] = [];
+        partners((partner) => {
+          reached.push(`${partner.id}`);
+          return { status_code: 1000 };
+        });
+        mockLocationsClientApi.broadcastToClients.mockRejectedValueOnce(
+          new Error('hasura down'),
+        );
+
+        expect(await send('CHARGING')).toBe(false);
+        expect(await send('CHARGING')).toBe(true);
+
+        expect(reached).toEqual(['7', '1']);
+      });
+
+      it('nothing to send: acknowledged', async () => {
+        partners();
+        await send('CHARGING');
+
+        expect(await send('CHARGING')).toBe(true);
+      });
+
+      it('after a Gireve tariff PATCH, the same status goes to the other partners only', async () => {
+        const reached: string[] = [];
+        partners((partner) => {
+          reached.push(`${partner.id}`);
+          return { status_code: 1000 };
+        });
+        (ConnectorMapper.fromGraphql as jest.Mock).mockImplementation(
+          (c: any) => ({ id: String(c.id), standard: 'IEC_62196_T2' }),
+        );
+
+        // same EVSE path as the status PATCH (ST1::3)
+        await broadcaster.broadcastPatchConnectorTariffsGireve(
+          tenant,
+          locationOcpiId,
+          'ST1',
+          3,
+          [{ id: 9, evseId: 3 } as any],
+          9,
+          ['T1'],
+          lastUpdated,
+          'CHARGING' as any,
+        );
+        await send('CHARGING');
+
+        expect(reached).toEqual(['7', '1']);
+      });
     });
   });
 
@@ -224,9 +380,6 @@ describe('LocationsBroadcaster', () => {
     const connectorB = { id: 10, evseId: 3, ocpiId: null } as any;
 
     beforeEach(() => {
-      (EvseMapper.mapEvseStatusFromConnectors as jest.Mock).mockReturnValue(
-        'AVAILABLE',
-      );
       (ConnectorMapper.fromGraphql as jest.Mock).mockImplementation(
         (c: any) => ({
           id: String(c.id),
@@ -245,6 +398,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       const arg = callArg();
@@ -259,6 +413,23 @@ describe('LocationsBroadcaster', () => {
       expect(arg.body.connectors).toHaveLength(2);
     });
 
+    it('sends the EVSE status it is given, not one from the connectors only', async () => {
+      await broadcaster.broadcastPatchConnectorTariffsGireve(
+        tenant,
+        'LOC1',
+        'ST1',
+        3,
+        [connectorA, connectorB],
+        9,
+        ['T1'],
+        lastUpdated,
+        'BLOCKED' as any,
+      );
+
+      expect(callArg().body.status).toBe('BLOCKED');
+      expect(EvseMapper.mapEvseStatusFromConnectors).not.toHaveBeenCalled();
+    });
+
     it('attaches the new tariff_ids to the changed connector only', async () => {
       await broadcaster.broadcastPatchConnectorTariffsGireve(
         tenant,
@@ -269,6 +440,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       const connectors = callArg().body.connectors;
@@ -294,6 +466,7 @@ describe('LocationsBroadcaster', () => {
         10,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       expect(callArg().body.connectors[0].id).toBe('10');
@@ -313,6 +486,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       expect(callArg().body.connectors).toHaveLength(1);
@@ -328,6 +502,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       const filter = callArg().partnerFilter!;
@@ -343,9 +518,6 @@ describe('LocationsBroadcaster', () => {
     const lastUpdated = new Date('2026-01-01T10:00:00Z');
 
     beforeEach(() => {
-      (EvseMapper.mapEvseStatusFromConnectors as jest.Mock).mockReturnValue(
-        'AVAILABLE',
-      );
       (ConnectorMapper.fromGraphql as jest.Mock).mockReturnValue({ id: '9' });
     });
 
@@ -368,6 +540,7 @@ describe('LocationsBroadcaster', () => {
         9,
         ['T1'],
         lastUpdated,
+        'AVAILABLE' as any,
       );
 
       const standardFilter = callArg(0).partnerFilter!;

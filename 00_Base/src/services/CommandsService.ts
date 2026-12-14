@@ -208,8 +208,11 @@ export class CommandsService {
         'Unknown charging station',
       );
     }
-    const { station: chargingStation, activeTransactionConnectorIds } =
-      stationContext;
+    const {
+      station: chargingStation,
+      activeTransactionConnectorIds,
+      activeTransactionEvseIds,
+    } = stationContext;
     if (!chargingStation.isOnline) {
       this.logger.error('Charging station is offline', {
         stationId: chargingStation.id,
@@ -245,6 +248,7 @@ export class CommandsService {
       startSession.evse_uid,
       startSession.connector_id,
       activeTransactionConnectorIds,
+      activeTransactionEvseIds,
     );
     if (!evseAvailability.available) {
       this.logger.warn('EVSE is not available for StartSession command', {
@@ -500,6 +504,7 @@ export class CommandsService {
     evseUid: string,
     connectorId?: string | null,
     activeTransactionConnectorIds?: ReadonlySet<number>,
+    activeTransactionEvseIds?: ReadonlySet<number>,
   ): { available: boolean; status: EvseStatus } {
     const evseTypeId = Number(EXTRACT_EVSE_ID(evseUid));
     const evse = Array.from(chargingStation.evses || []).find(
@@ -521,9 +526,13 @@ export class CommandsService {
       );
     }
 
+    // An EVSE charging under OCPP 2.0.1 reports Occupied, and its transaction
+    // may have no connectorId: count it per EVSE. No BLOCKED here: a driver
+    // whose car is still plugged in after a charge may start a new session.
     const status = EvseMapper.mapEvseStatusFromConnectors(
       connectors,
       activeTransactionConnectorIds,
+      { hasActiveTransaction: activeTransactionEvseIds?.has(evse.id!) },
     );
     return {
       available: status === EvseStatus.AVAILABLE,

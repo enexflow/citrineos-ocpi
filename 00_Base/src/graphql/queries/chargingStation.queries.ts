@@ -24,6 +24,8 @@ export const GET_CHARGING_STATION_BY_ID_QUERY = gql`
       location: Location {
         id
         ocpiId
+        ownerTenantPartnerId
+        disableOCPI
       }
       createdAt
       updatedAt
@@ -35,6 +37,8 @@ export const GET_CHARGING_STATION_BY_ID_QUERY = gql`
         evseId
         physicalReference
         removed
+        # REMOVED / PLANNED: no computed status is pushed (Locations module)
+        ocpiStatus
         createdAt
         updatedAt
         evseTypeId

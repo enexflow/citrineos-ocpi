@@ -65,6 +65,11 @@ export const GET_OUR_LOCATIONS_QUERY = gql`
         locationId
         createdAt
         updatedAt
+        # EVSE status: running transactions per EVSE, read through the station
+        # (indexed stationId); EvseActivityService looks up the rest on demand
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
         evses: Evses {
           id
           stationId
@@ -248,6 +253,11 @@ export const GET_OWN_LOCATION_QUERY = gql`
         locationId
         createdAt
         updatedAt
+        # EVSE status: running transactions per EVSE, read through the station
+        # (indexed stationId); EvseActivityService looks up the rest on demand
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
         evses: Evses {
           id
           stationId
@@ -327,6 +337,11 @@ export const GET_EVSE_BY_ID_QUERY = gql`
         locationId
         createdAt
         updatedAt
+        # EVSE status: running transactions per EVSE, read through the station
+        # (indexed stationId); EvseActivityService looks up the rest on demand
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
         # $evseId is the EVSE number from the published uid {stationId}::{evseTypeId}
         evses: Evses(where: { evseTypeId: { _eq: $evseId } }) {
           id

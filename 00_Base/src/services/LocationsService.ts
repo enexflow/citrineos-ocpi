@@ -6,6 +6,8 @@ import { Logger } from 'tslog';
 import { Service } from 'typedi';
 import { LocationsClientApi } from '../trigger/LocationsClientApi.js';
 import { LocationReceiverService } from './LocationReceiverService.js';
+import { EvseActivityService } from './EvseActivityService.js';
+import type { StationActivityInput } from './EvseActivityService.js';
 import type {
   LocationResponse,
   PaginatedLocationResponse,
@@ -91,7 +93,19 @@ export class LocationsService {
     private ocpiGraphqlClient: OcpiGraphqlClient,
     private locationsClientApi: LocationsClientApi,
     private locationReceiverService: LocationReceiverService,
+    private evseActivityService: EvseActivityService,
   ) {}
+
+  /** Connectors still plugged in after their charge, for the EVSE status (BLOCKED). */
+  private findBlockedConnectorIds(
+    locations: Array<{ chargingPool?: unknown[] | null }>,
+  ): Promise<Set<number>> {
+    return this.evseActivityService.findBlockedConnectorIds(
+      locations.flatMap(
+        (location) => (location.chargingPool ?? []) as StationActivityInput[],
+      ),
+    );
+  }
 
   /**
    * Sender Methods
@@ -141,9 +155,15 @@ export class LocationsService {
     >(GET_OUR_LOCATIONS_QUERY, variables);
 
     // Map GraphQL DTOs to OCPI DTOs
+    const blockedConnectorIds = await this.findBlockedConnectorIds(
+      response.Locations,
+    );
     const locations =
       response.Locations.map((value) =>
-        LocationMapper.fromGraphql(value as unknown as LocationDto),
+        LocationMapper.fromGraphql(
+          value as unknown as LocationDto,
+          blockedConnectorIds,
+        ),
       ) ?? [];
     const locationsTotal = locations.length;
 
@@ -214,6 +234,7 @@ export class LocationsService {
       }
       const location = LocationMapper.fromGraphql(
         response.Locations[0] as unknown as LocationDto,
+        await this.findBlockedConnectorIds([response.Locations[0]]),
       );
       return buildOcpiResponse(
         OcpiResponseStatusCode.GenericSuccessCode,
@@ -259,6 +280,7 @@ export class LocationsService {
       const evse = EvseMapper.fromGraphql(
         response.Locations[0].chargingPool[0] as unknown as ChargingStationDto,
         response.Locations[0].chargingPool[0].evses[0] as EvseDto,
+        await this.findBlockedConnectorIds([response.Locations[0]]),
       );
       return buildOcpiResponse(OcpiResponseStatusCode.GenericSuccessCode, evse);
     } catch (e) {
