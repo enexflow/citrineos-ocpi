@@ -99,4 +99,14 @@ export class EvseStatusPushState {
     for (const { timer } of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
   }
+
+  /**
+   * Back to a fresh start, when this pod stops being the leader: its timers
+   * must not fire next to the new leader's, and what it sent tells nothing of
+   * what partners hold by the time it leads again.
+   */
+  reset(): void {
+    this.cancelAll();
+    this.lastSent.clear();
+  }
 }
