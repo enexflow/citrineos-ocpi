@@ -278,45 +278,57 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
       return;
     }
 
-    const chargingStationResponse = await this.ocpiGraphqlClient.request<
-      GetChargingStationByIdQueryResult,
-      GetChargingStationByIdQueryVariables
-    >(GET_CHARGING_STATION_BY_ID_QUERY, { id: evseDto.stationId! });
-    const station = chargingStationResponse.ChargingStations[0];
-    if (!station) {
-      this._logger.error(
-        `Charging Station not found for ID ${evseDto.stationId}, cannot broadcast.`,
-      );
-      return;
-    }
-    const evse = station.evses?.find((e) => e.id === evseDto.id);
-    if (!evse) {
-      this._logger.error(
-        `EVSE ${evseDto.id} not found on station ${evseDto.stationId}`,
+    const override = ocpiStatusOverride(evseDto.ocpiStatus);
+    if (!override) {
+      // back to null (or any non-override value): publish the real status
+      // again, computed like every other push (transactions, BLOCKED)
+      await this.pushEvseStatus(
+        evseDto.tenant!,
+        evseDto.stationId!,
+        evseDto.id!,
+        `ocpiStatus ${evseDto.ocpiStatus ?? 'cleared'}`,
       );
       return;
     }
 
-    // back to null (or any non-override value): publish the real status again
-    const status =
-      ocpiStatusOverride(evseDto.ocpiStatus) ??
-      EvseMapper.mapEvseStatusFromConnectors(
-        (station.connectors?.filter((c) => c.evseId === evse.id) ??
-          []) as unknown as ConnectorDto[],
-        EvseMapper.activeTransactionConnectorIds(station),
-      );
+    await this.evseStatusPushState.runExclusive(
+      evseDto.stationId!,
+      async () => {
+        const chargingStationResponse = await this.ocpiGraphqlClient.request<
+          GetChargingStationByIdQueryResult,
+          GetChargingStationByIdQueryVariables
+        >(GET_CHARGING_STATION_BY_ID_QUERY, { id: evseDto.stationId! });
+        const station = chargingStationResponse.ChargingStations[0];
+        if (!station) {
+          this._logger.error(
+            `Charging Station not found for ID ${evseDto.stationId}, cannot broadcast.`,
+          );
+          return;
+        }
+        const evse = station.evses?.find((e) => e.id === evseDto.id);
+        if (!evse) {
+          this._logger.error(
+            `EVSE ${evseDto.id} not found on station ${evseDto.stationId}`,
+          );
+          return;
+        }
+        this._logger.info(
+          `EVSE ${station.id}::${evse.evseTypeId} status ${override} (ocpiStatus)`,
+        );
 
-    // ocpiStatus is often set without touching updatedAt (Hasura mutation),
-    // and partners may drop a PATCH older than what they hold
-    await this.locationsBroadcaster.broadcastPatchEvseStatus(
-      evseDto.tenant!,
-      evse as unknown as EvseDto,
-      new Date(),
-      OWN_LOCATION_OCPI_ID({
-        id: station.locationId,
-        ocpiId: station.location?.ocpiId,
-      }),
-      status,
+        // ocpiStatus is often set without touching updatedAt (Hasura mutation),
+        // and partners may drop a PATCH older than what they hold
+        await this.locationsBroadcaster.broadcastPatchEvseStatus(
+          evseDto.tenant!,
+          evse as unknown as EvseDto,
+          new Date(),
+          OWN_LOCATION_OCPI_ID({
+            id: station.locationId,
+            ocpiId: station.location?.ocpiId,
+          }),
+          override,
+        );
+      },
     );
   }
 

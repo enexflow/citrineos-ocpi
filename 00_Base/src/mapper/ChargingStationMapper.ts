@@ -20,6 +20,8 @@ export type TransactionChargingStationRow = {
 export type ChargingStationByIdQueryContext = {
   station: ChargingStationDto;
   activeTransactionConnectorIds: ReadonlySet<number>;
+  // per EVSE: OCPP 2.0.1 transactions may have no connectorId
+  activeTransactionEvseIds: ReadonlySet<number>;
 };
 
 export class ChargingStationMapper {
@@ -67,6 +69,7 @@ export class ChargingStationMapper {
       station,
       activeTransactionConnectorIds:
         EvseMapper.activeTransactionConnectorIds(row),
+      activeTransactionEvseIds: EvseMapper.activeTransactionEvseIds(row),
     };
   }
 

@@ -17,8 +17,38 @@ jest.mock('../module/LocationsModuleApi.js', () => ({
   LocationsModuleApi: class LocationsModuleApiStub {},
 }));
 
+// @zetra/citrineos-base is ESM-only and Jest's CJS runtime cannot parse it:
+// stub the enum the real status mapping reads (as EvseMapper.status.test.ts)
+jest.mock('@zetra/citrineos-base', () => ({
+  ConnectorStatusEnum: Object.fromEntries(
+    [
+      'Available',
+      'Occupied',
+      'Preparing',
+      'Charging',
+      'SuspendedEVSE',
+      'SuspendedEV',
+      'Finishing',
+      'Reserved',
+      'Unavailable',
+      'Faulted',
+      'Unknown',
+    ].map((v) => [v, v]),
+  ),
+}));
+
 jest.mock('@citrineos/ocpi-base', () => {
   const { Token: TypediToken } = require('typedi');
+  const path = require('path');
+
+  // 00_Base may resolve @zetra/citrineos-base to another copy (a local
+  // citrineos-core link): give it the same stub before loading the mapper
+  jest.doMock(
+    require.resolve('@zetra/citrineos-base', {
+      paths: [path.join(__dirname, '../../../../00_Base')],
+    }),
+    () => jest.requireMock('@zetra/citrineos-base'),
+  );
 
   // handlers are called directly here, so the decorator is a no-op
   const AsDtoEventHandler = () =>
@@ -58,62 +88,22 @@ jest.mock('@citrineos/ocpi-base', () => {
       ConnectorTariff: 'ConnectorTariff',
       Transaction: 'Transaction',
     },
-    // stand-in for the real mapping (EvseMapper.status.test.ts): CHARGING if
-    // a connector charges, or is Occupied with a transaction on the EVSE;
-    // BLOCKED if Occupied after the charge; else AVAILABLE
-    EvseMapper: {
-      activeTransactionConnectorIds: jest.fn(() => new Set<number>()),
-      evseActivity: jest.fn(
-        (
-          s: { activeTransactions?: Array<{ evseId?: number | null }> },
-          evseDbId: number,
-          blockedConnectorIds?: ReadonlySet<number>,
-        ) => ({
-          hasActiveTransaction:
-            s.activeTransactions?.some((t) => t.evseId === evseDbId) ?? false,
-          blockedConnectorIds,
-        }),
-      ),
-      mapEvseStatusFromConnectors: jest.fn(
-        (
-          connectors: Array<{ id: number; status: string }>,
-          _activeTransactionConnectorIds?: unknown,
-          activity: {
-            hasActiveTransaction?: boolean;
-            blockedConnectorIds?: ReadonlySet<number>;
-          } = {},
-        ) => {
-          const occupied = connectors.filter((c) => c.status === 'Occupied');
-          if (
-            connectors.some((c) => c.status === 'Charging') ||
-            (activity.hasActiveTransaction && occupied.length > 0)
-          )
-            return 'CHARGING';
-          if (occupied.some((c) => activity.blockedConnectorIds?.has(c.id)))
-            return 'BLOCKED';
-          return 'AVAILABLE';
-        },
-      ),
-    },
-    // nothing blocked unless a test says so
+    // the real status rules and push queue: the module's behaviour depends on
+    // them (EvseMapper.status.test.ts and EvseStatusPushState.test.ts cover
+    // them on their own)
+    EvseMapper: jest.requireActual(
+      '../../../../00_Base/src/mapper/LocationMapper',
+    ).EvseMapper,
+    ConnectorMapper: jest.requireActual(
+      '../../../../00_Base/src/mapper/LocationMapper',
+    ).ConnectorMapper,
+    EvseStatusPushState: jest.requireActual(
+      '../../../../00_Base/src/services/EvseStatusPushState',
+    ).EvseStatusPushState,
+    // nothing blocked unless a test says so (its queries:
+    // EvseActivityService.test.ts)
     EvseActivityService: class {
       findBlockedConnectorIds = jest.fn(async () => new Set<number>());
-    },
-    // no queue needed here: handlers are awaited one by one
-    EvseStatusPushState: class {
-      runExclusive<T>(_key: string, task: () => Promise<T>): Promise<T> {
-        return task();
-      }
-    },
-    // stand-in for the real one: the linked Tariff's ocpiTariffId
-    ConnectorMapper: {
-      publishedTariffIds: (
-        _connectorId: unknown,
-        links?: Array<{ Tariff?: { ocpiTariffId?: string | null } | null }>,
-      ) =>
-        links?.flatMap((l) =>
-          l.Tariff?.ocpiTariffId ? [l.Tariff.ocpiTariffId] : [],
-        ),
     },
     GET_CHARGING_STATION_BY_ID_QUERY: 'GET_CHARGING_STATION_BY_ID_QUERY',
     GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY:
@@ -184,6 +174,8 @@ describe('LocationsModule EVSE ocpiStatus', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    // the real rules, watched to see which connectors they are given
+    jest.spyOn(EvseMapper, 'mapEvseStatusFromConnectors');
     request = jest.fn();
     broadcaster = {
       broadcastPatchEvseStatus: jest.fn().mockResolvedValue(undefined),
@@ -566,7 +558,8 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       startTransaction();
       await mod.handleTransactionChange(transactionInsert());
 
-      // AVAILABLE was already sent before the plug-in: the broadcaster drops it
+      // the module recomputes on each event; the broadcaster (mocked here)
+      // skips AVAILABLE when it is the last status sent
       expect(pushed()).toEqual(['AVAILABLE', 'CHARGING']);
       const [t, evse, , locationOcpiId] =
         broadcaster.broadcastPatchEvseStatus.mock.calls[1];
@@ -581,8 +574,55 @@ describe('LocationsModule EVSE ocpiStatus', () => {
       connectorStatus = 'Occupied';
       await mod.handleConnectorUpdate(connectorEvent());
 
-      // the first AVAILABLE is dropped by the broadcaster (same as last sent)
+      // no car reported yet when the transaction starts: AVAILABLE, which the
+      // broadcaster (mocked here) skips when it is the last status sent
       expect(pushed()).toEqual(['AVAILABLE', 'CHARGING']);
+    });
+
+    // connector status and TransactionEvent arrive 0.4 s apart on separate
+    // queues: the second read must wait for the first push, or a slow
+    // AVAILABLE could be sent after CHARGING and stay there
+    it('Occupied and Started at once: reads and pushes one after the other', async () => {
+      const flush = () => new Promise((r) => setImmediate(r));
+      const events: string[] = [];
+      const readDb = request.getMockImplementation()!;
+      let releaseFirstRead!: () => void;
+      const firstReadHeld = new Promise<void>((r) => (releaseFirstRead = r));
+      let stationReads = 0;
+      request.mockImplementation(async (query: string, vars: object) => {
+        if (query !== 'GET_CHARGING_STATION_BY_ID_QUERY')
+          return readDb(query, vars);
+        const n = ++stationReads;
+        const snapshot = await readDb(query, vars);
+        events.push(`read ${n}`);
+        if (n === 1) await firstReadHeld;
+        return snapshot;
+      });
+      broadcaster.broadcastPatchEvseStatus.mockImplementation(
+        async (...args: unknown[]) => {
+          events.push(`push ${args[4]}`);
+        },
+      );
+
+      connectorStatus = 'Occupied';
+      const occupied = mod.handleConnectorUpdate(connectorEvent());
+      await flush();
+      startTransaction();
+      const started = mod.handleTransactionChange(transactionInsert());
+      await flush();
+
+      // the transaction event waits behind the slow connector event
+      expect(events).toEqual(['read 1']);
+
+      releaseFirstRead();
+      await Promise.all([occupied, started]);
+
+      expect(events).toEqual([
+        'read 1',
+        'push AVAILABLE',
+        'read 2',
+        'push CHARGING',
+      ]);
     });
 
     it('Ended with the cable still plugged: BLOCKED', async () => {

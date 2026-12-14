@@ -437,6 +437,18 @@ export type GetConnectorStatusChangeSinceQueryResult = {
   }>
 };
 
+export type GetEvseLastEndedTransactionQueryVariables = Exact<{
+  stationId: Scalars['String']['input'];
+  evseId: Scalars['Int']['input'];
+}>;
+
+
+export type GetEvseLastEndedTransactionQueryResult = {
+  Transactions: Array<{
+    endTime?: any | null
+  }>
+};
+
 export type GetTransactionEvseQueryVariables = Exact<{
   id: Scalars['Int']['input'];
 }>;
@@ -554,10 +566,6 @@ export type GetChargingStationByIdQueryResult = {
       id: number,
       connectorId?: number | null,
       evseId?: number | null
-    }>,
-    lastEndedTransactions: Array<{
-      evseId?: number | null,
-      endTime?: any | null
     }>,
     tenant: {
       partyId?: string | null,
@@ -1275,10 +1283,6 @@ export type GetOurLocationsQueryResult = {
       activeTransactions: Array<{
         evseId?: number | null
       }>,
-      lastEndedTransactions: Array<{
-        evseId?: number | null,
-        endTime?: any | null
-      }>,
       evses: Array<{
         id: number,
         stationId?: string | null,
@@ -1467,10 +1471,6 @@ export type GetLocationByOcpiIdQueryResult = {
       activeTransactions: Array<{
         evseId?: number | null
       }>,
-      lastEndedTransactions: Array<{
-        evseId?: number | null,
-        endTime?: any | null
-      }>,
       evses: Array<{
         id: number,
         stationId?: string | null,
@@ -1551,10 +1551,6 @@ export type GetEvseByIdQueryResult = {
       updatedAt: any,
       activeTransactions: Array<{
         evseId?: number | null
-      }>,
-      lastEndedTransactions: Array<{
-        evseId?: number | null,
-        endTime?: any | null
       }>,
       evses: Array<{
         id: number,
