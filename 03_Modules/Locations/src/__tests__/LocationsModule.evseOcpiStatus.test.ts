@@ -42,13 +42,16 @@ jest.mock('@citrineos/ocpi-base', () => {
   const path = require('path');
 
   // 00_Base may resolve @zetra/citrineos-base to another copy (a local
-  // citrineos-core link): give it the same stub before loading the mapper
-  jest.doMock(
-    require.resolve('@zetra/citrineos-base', {
-      paths: [path.join(__dirname, '../../../../00_Base')],
-    }),
-    () => jest.requireMock('@zetra/citrineos-base'),
-  );
+  // citrineos-core link): give it the same stub before loading the mapper.
+  // Only then: on the same copy (CI) this would make the stub load itself.
+  const coreBaseFrom00Base = require.resolve('@zetra/citrineos-base', {
+    paths: [path.join(__dirname, '../../../../00_Base')],
+  });
+  if (coreBaseFrom00Base !== require.resolve('@zetra/citrineos-base')) {
+    jest.doMock(coreBaseFrom00Base, () =>
+      jest.requireMock('@zetra/citrineos-base'),
+    );
+  }
 
   // handlers are called directly here, so the decorator is a no-op
   const AsDtoEventHandler = () =>
