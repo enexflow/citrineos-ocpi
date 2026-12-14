@@ -200,6 +200,27 @@ export const GET_TRANSACTION_EVSE_QUERY = gql`
   }
 `;
 
+// EVSE status: when the last transaction of an EVSE ended, to tell a car that
+// charged and stays plugged in (BLOCKED at once) from one that just arrived
+// (EvseActivityService). evseId is the DB id. stationId first: the only index
+// is (stationId, transactionId).
+export const GET_EVSE_LAST_ENDED_TRANSACTION_QUERY = gql`
+  query GetEvseLastEndedTransaction($stationId: String!, $evseId: Int!) {
+    Transactions(
+      where: {
+        stationId: { _eq: $stationId }
+        evseId: { _eq: $evseId }
+        isActive: { _eq: false }
+        endTime: { _is_null: false }
+      }
+      order_by: { endTime: desc }
+      limit: 1
+    ) {
+      endTime
+    }
+  }
+`;
+
 // Transaction-end catch-up: roaming transactions (token owned by a partner) that ended in a
 // window, oldest first, one page at a time. Paired with FIND_CDRS_BY_TRANSACTION_IDS_QUERY to
 // find the ones that have no CDR row yet (Hasura has no Transactions -> Cdrs relationship).
