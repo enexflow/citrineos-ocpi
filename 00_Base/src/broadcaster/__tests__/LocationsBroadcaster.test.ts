@@ -136,8 +136,7 @@ describe('LocationsBroadcaster', () => {
       );
     });
 
-    // No partnerFilter => every eligible partner gets the status patch.
-    it('applies no partner filter, so all partners receive it', async () => {
+    it('sends to every partner that does not hold the status yet, Gireve or not', async () => {
       await broadcaster.broadcastPatchEvseStatus(
         tenant,
         evseDto,
@@ -146,7 +145,9 @@ describe('LocationsBroadcaster', () => {
         'CHARGING' as any,
       );
 
-      expect(callArg().partnerFilter).toBeUndefined();
+      const filter = callArg().partnerFilter!;
+      expect(filter(GIREVE_PARTNER)).toBe(true);
+      expect(filter(NORMAL_PARTNER)).toBe(true);
     });
 
     it('throws when the location id is empty', async () => {
@@ -175,12 +176,12 @@ describe('LocationsBroadcaster', () => {
           locationOcpiId,
           'AVAILABLE' as any,
         ),
-      ).resolves.toBeUndefined();
+      ).resolves.toBe(false);
       expect(mockLogger.error).toHaveBeenCalled();
     });
 
     // Gireve allows one request per minute per EVSE (2914 TOO_MANY_REQUESTS)
-    describe('no PATCH when the status is the last one sent', () => {
+    describe('no PATCH to a partner that holds the status already', () => {
       const send = (status: string, evse = evseDto) =>
         broadcaster.broadcastPatchEvseStatus(
           tenant,
@@ -189,10 +190,44 @@ describe('LocationsBroadcaster', () => {
           locationOcpiId,
           status as any,
         );
-      const ok = [{ status_code: 1000 }];
+      type Answer = { status_code: number } | Error;
 
-      it('sends a status once, then again only when it changes', async () => {
-        mockLocationsClientApi.broadcastToClients.mockResolvedValue(ok);
+      /**
+       * broadcastToClients over Gireve and another partner, as BaseClientApi
+       * runs it: partnerFilter, then each partner's answer (an Error is a
+       * failed request, left out of the responses).
+       */
+      const partners = (
+        answer: (partner: { id: number }, call: number) => Answer = () => ({
+          status_code: 1000,
+        }),
+      ) => {
+        let call = 0;
+        mockLocationsClientApi.broadcastToClients.mockImplementation(
+          async (params: any) => {
+            const responses: unknown[] = [];
+            for (const partner of [GIREVE_PARTNER, NORMAL_PARTNER]) {
+              if (params.partnerFilter && !params.partnerFilter(partner))
+                continue;
+              const a = answer(partner, call);
+              if (a instanceof Error) {
+                params.onRequestFailed?.(partner);
+                continue;
+              }
+              responses.push(a);
+              params.onRequestSucceeded?.(partner, a);
+            }
+            call++;
+            return responses;
+          },
+        );
+      };
+      it('reaches each partner once per status change', async () => {
+        const reached: string[] = [];
+        partners((partner) => {
+          reached.push(`${partner.id}`);
+          return { status_code: 1000 };
+        });
 
         await send('AVAILABLE');
         await send('AVAILABLE');
@@ -200,88 +235,101 @@ describe('LocationsBroadcaster', () => {
         await send('CHARGING');
         await send('AVAILABLE');
 
-        expect(
-          mockLocationsClientApi.broadcastToClients.mock.calls.map(
-            ([p]) => p.body.status,
-          ),
-        ).toEqual(['AVAILABLE', 'CHARGING', 'AVAILABLE']);
+        expect(reached).toEqual(['7', '1', '7', '1', '7', '1']);
       });
 
       it('keeps one last status per EVSE', async () => {
-        mockLocationsClientApi.broadcastToClients.mockResolvedValue(ok);
+        const reached: string[] = [];
+        partners((partner) => {
+          reached.push(`${partner.id}`);
+          return { status_code: 1000 };
+        });
 
         await send('CHARGING');
         await send('CHARGING', { stationId: 'ST1', evseTypeId: 4 } as any);
 
-        expect(mockLocationsClientApi.broadcastToClients).toHaveBeenCalledTimes(
-          2,
-        );
+        expect(reached).toEqual(['7', '1', '7', '1']);
       });
 
-      it('sends again a status a partner rejected (2914 is not retried)', async () => {
-        mockLocationsClientApi.broadcastToClients
-          .mockResolvedValueOnce([{ status_code: 2914 }])
-          .mockResolvedValue(ok);
+      it('sends again only to the partner that refused (2914), not to the one up to date', async () => {
+        const reached: string[] = [];
+        partners((partner, call) => {
+          reached.push(`${call}:${partner.id}`);
+          return partner.id === GIREVE_PARTNER.id && call === 0
+            ? { status_code: 2914 }
+            : { status_code: 1000 };
+        });
 
-        await send('CHARGING');
-        await send('CHARGING');
+        expect(await send('CHARGING')).toBe(false);
+        expect(await send('CHARGING')).toBe(true);
         await send('CHARGING');
 
-        expect(mockLocationsClientApi.broadcastToClients).toHaveBeenCalledTimes(
-          2,
-        );
+        expect(reached).toEqual(['0:7', '0:1', '1:7']);
       });
 
-      it('sends again a status whose broadcast failed', async () => {
-        mockLocationsClientApi.broadcastToClients
-          .mockRejectedValueOnce(new Error('partner 500'))
-          .mockResolvedValue(ok);
+      it('sends again only to the partner whose request failed', async () => {
+        const reached: string[] = [];
+        partners((partner, call) => {
+          reached.push(`${call}:${partner.id}`);
+          return partner.id === NORMAL_PARTNER.id && call === 0
+            ? new Error('ECONNRESET')
+            : { status_code: 1000 };
+        });
 
-        await send('CHARGING');
-        await send('CHARGING');
+        expect(await send('BLOCKED')).toBe(false);
+        expect(await send('BLOCKED')).toBe(true);
 
-        expect(mockLocationsClientApi.broadcastToClients).toHaveBeenCalledTimes(
-          2,
-        );
+        expect(reached).toEqual(['0:7', '0:1', '1:1']);
       });
 
-      // broadcastToClients catches a partner's error and leaves it out of its
-      // responses: here the only partner failed, so the responses are empty
-      it('sends again a status a partner failed on, even with no response to check', async () => {
-        mockLocationsClientApi.broadcastToClients
-          .mockImplementationOnce(
-            async (params: { onRequestFailed?: (p: unknown) => void }) => {
-              params.onRequestFailed?.({ id: 17 });
-              return [];
-            },
-          )
-          .mockResolvedValue(ok);
-
-        await send('CHARGING');
-        await send('CHARGING');
-        await send('CHARGING');
-
-        expect(mockLocationsClientApi.broadcastToClients).toHaveBeenCalledTimes(
-          2,
+      it('sends again to everyone when the broadcast itself failed', async () => {
+        const reached: string[] = [];
+        partners((partner) => {
+          reached.push(`${partner.id}`);
+          return { status_code: 1000 };
+        });
+        mockLocationsClientApi.broadcastToClients.mockRejectedValueOnce(
+          new Error('hasura down'),
         );
+
+        expect(await send('CHARGING')).toBe(false);
+        expect(await send('CHARGING')).toBe(true);
+
+        expect(reached).toEqual(['7', '1']);
       });
 
-      it('sends again when one partner failed and another accepted', async () => {
-        mockLocationsClientApi.broadcastToClients
-          .mockImplementationOnce(
-            async (params: { onRequestFailed?: (p: unknown) => void }) => {
-              params.onRequestFailed?.({ id: 17 });
-              return ok;
-            },
-          )
-          .mockResolvedValue(ok);
-
-        await send('CHARGING');
+      it('nothing to send: acknowledged', async () => {
+        partners();
         await send('CHARGING');
 
-        expect(mockLocationsClientApi.broadcastToClients).toHaveBeenCalledTimes(
-          2,
+        expect(await send('CHARGING')).toBe(true);
+      });
+
+      it('after a Gireve tariff PATCH, the same status goes to the other partners only', async () => {
+        const reached: string[] = [];
+        partners((partner) => {
+          reached.push(`${partner.id}`);
+          return { status_code: 1000 };
+        });
+        (ConnectorMapper.fromGraphql as jest.Mock).mockImplementation(
+          (c: any) => ({ id: String(c.id), standard: 'IEC_62196_T2' }),
         );
+
+        // same EVSE path as the status PATCH (ST1::3)
+        await broadcaster.broadcastPatchConnectorTariffsGireve(
+          tenant,
+          locationOcpiId,
+          'ST1',
+          3,
+          [{ id: 9, evseId: 3 } as any],
+          9,
+          ['T1'],
+          lastUpdated,
+          'CHARGING' as any,
+        );
+        await send('CHARGING');
+
+        expect(reached).toEqual(['7', '1']);
       });
     });
   });

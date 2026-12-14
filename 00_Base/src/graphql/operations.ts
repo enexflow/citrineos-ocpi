@@ -423,30 +423,19 @@ export type FindSentCdrByTransactionQueryResult = {
   }>
 };
 
-export type GetConnectorStatusChangeSinceQueryVariables = Exact<{
+export type GetConnectorRecentStatusesQueryVariables = Exact<{
   stationId: Scalars['String']['input'];
   evseId: Scalars['Int']['input'];
   connectorId: Scalars['Int']['input'];
-  since: Scalars['timestamptz']['input'];
+  limit: Scalars['Int']['input'];
 }>;
 
 
-export type GetConnectorStatusChangeSinceQueryResult = {
+export type GetConnectorRecentStatusesQueryResult = {
   StatusNotifications: Array<{
-    id: number
-  }>
-};
-
-export type GetEvseLastEndedTransactionQueryVariables = Exact<{
-  stationId: Scalars['String']['input'];
-  evseId: Scalars['Int']['input'];
-}>;
-
-
-export type GetEvseLastEndedTransactionQueryResult = {
-  Transactions: Array<{
-    endTime?: any | null
-  }>
+    connectorStatus?: string | null,
+    createdAt: any,
+  }>,
 };
 
 export type GetTransactionEvseQueryVariables = Exact<{

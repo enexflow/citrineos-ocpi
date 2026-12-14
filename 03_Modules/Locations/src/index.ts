@@ -65,6 +65,24 @@ const ocpiStatusOverride = (
     ? (ocpiStatus as EvseStatus)
     : undefined;
 
+/** recheck a little after a car turns BLOCKED, so the history shows it */
+const RECHECK_MARGIN_MS = 1_000;
+/** a rejected or failed status PATCH is sent again after Gireve's 1 min */
+const STATUS_RETRY_DELAY_MS = 65_000;
+/** then the next connector update (15 min TriggerMessage) takes over */
+const MAX_STATUS_RETRIES = 3;
+/**
+ * Tariff changes of one EVSE within this delay give a single Gireve PATCH
+ * (EVSE with all its connectors): a bulk change on N connectors would
+ * otherwise send N PATCHes, all but the first refused (2914).
+ */
+const GIREVE_TARIFF_PATCH_DELAY_MS = 5_000;
+
+const statusTimerKey = (stationId: string, evseDbId: number) =>
+  `status ${stationId} ${evseDbId}`;
+const gireveTariffTimerKey = (stationId: string, evseDbId: number) =>
+  `gireve-tariff ${stationId} ${evseDbId}`;
+
 type EvseNotifyPayload = Partial<EvseDto> & {
   tenant?: TenantDto;
   ownerTenantPartner?: {
@@ -131,6 +149,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
 
   async shutdown(): Promise<void> {
     this._logger.info('Shutting down Locations Module...');
+    this.evseStatusPushState.cancelAll();
     await super.shutdown();
   }
 
@@ -446,36 +465,74 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
    * TransactionEvent Started, and the end of a transaction changes no
    * connector status. One station at a time, so the later event reads the DB
    * after the earlier one has pushed.
+   *
+   * Also schedules the next recompute of the EVSE, when one is due: a car
+   * Occupied without a transaction turns BLOCKED after a delay, with no event
+   * at that moment; a PATCH a partner refused (2914) or failed is sent again.
    */
   private async pushEvseStatus(
     tenant: TenantDto,
     stationId: string,
     evseDbId: number,
     reason: string,
+    retry = 0,
   ): Promise<void> {
     await this.evseStatusPushState.runExclusive(stationId, async () => {
+      const timerKey = statusTimerKey(stationId, evseDbId);
       const computed = await this.computeEvseStatus(stationId, evseDbId);
-      if (!computed) return;
-      const { status, evse, locationOcpiId } = computed;
+      if (!computed) {
+        this.evseStatusPushState.cancel(timerKey);
+        return;
+      }
+      const { status, evse, locationOcpiId, recheckAt } = computed;
       this._logger.info(
         `EVSE ${stationId}::${evse.evseTypeId} status ${status} (${reason})`,
       );
 
       // now, not the connector's updatedAt: a transaction-driven push must not
       // carry an older last_updated than the previous one
-      await this.locationsBroadcaster.broadcastPatchEvseStatus(
-        tenant,
-        evse as unknown as EvseDto,
-        new Date(),
-        locationOcpiId,
-        status,
-      );
+      const acknowledged =
+        await this.locationsBroadcaster.broadcastPatchEvseStatus(
+          tenant,
+          evse as unknown as EvseDto,
+          new Date(),
+          locationOcpiId,
+          status,
+        );
+
+      if (!acknowledged && retry < MAX_STATUS_RETRIES) {
+        this.evseStatusPushState.schedule(timerKey, STATUS_RETRY_DELAY_MS, () =>
+          this.pushEvseStatus(
+            tenant,
+            stationId,
+            evseDbId,
+            `retry ${retry + 1} of a refused PATCH`,
+            retry + 1,
+          ),
+        );
+      }
+      if (recheckAt) {
+        this.evseStatusPushState.schedule(
+          timerKey,
+          recheckAt.getTime() - Date.now() + RECHECK_MARGIN_MS,
+          () =>
+            this.pushEvseStatus(
+              tenant,
+              stationId,
+              evseDbId,
+              'plugged in without a transaction',
+            ),
+        );
+      } else if (acknowledged) {
+        this.evseStatusPushState.cancel(timerKey);
+      }
     });
   }
 
   /**
    * The OCPI status of one of our EVSEs, from its connectors, its transactions
-   * and, for a car still plugged in after its charge, the station history.
+   * and, for a car Occupied without a transaction, the station history (since
+   * when it is plugged in).
    * Undefined when the EVSE must not get a computed status: partner-owned or
    * OCPI-disabled location, ocpiStatus REMOVED / PLANNED, or not found.
    */
@@ -491,6 +548,8 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
           evseTypeId?: number | null;
         };
         locationOcpiId: string;
+        /** when a car Occupied without a transaction turns BLOCKED */
+        recheckAt?: Date;
       }
     | undefined
   > {
@@ -528,14 +587,13 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
 
     const connectors =
       station.connectors?.filter((c) => c.evseId === evseDbId) ?? [];
-    const blockedConnectorIds =
-      await this.evseActivityService.findBlockedConnectorIds([
-        { ...station, evses: [{ ...evse, connectors }] },
-      ]);
+    const blocked = await this.evseActivityService.findBlockedConnectors([
+      { ...station, evses: [{ ...evse, connectors }] },
+    ]);
     const status = EvseMapper.mapEvseStatusFromConnectors(
       connectors as unknown as ConnectorDto[],
       EvseMapper.activeTransactionConnectorIds(station),
-      EvseMapper.evseActivity(station, evseDbId, blockedConnectorIds),
+      EvseMapper.evseActivity(station, evseDbId, blocked.ids),
     );
     return {
       status,
@@ -544,6 +602,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
         id: station.locationId,
         ocpiId: station.location?.ocpiId,
       }),
+      recheckAt: blocked.recheckAt,
     };
   }
 
@@ -579,68 +638,14 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     // You have transfer the status (=AVAILABLE) of the evse
     // AND you also transfer the information of the new tariff.ID associated to the connector.
     // so we need to get the evse and the connectors and the tariffs and broadcast the evse status and the connectors with the new tariff
-
-    //query to get the connector and the tariffs and evse with all the connectors (for gireve receiver)
-    const connector = await this.ocpiGraphqlClient.request<
-      GetOwnConnectorForTariffBroadcastQueryResult,
-      GetOwnConnectorForTariffBroadcastQueryVariables
-    >(GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY, {
-      connectorId: payload.connectorId,
-    });
-
-    const row = connector.Connectors_by_pk;
-    if (!row) return;
-
-    const location = row.ChargingStation?.Location;
-    if (!location) {
-      this._logger.warn(
-        `Connector ${payload.connectorId} has no Location, skipping tariff broadcast.`,
-      );
-      return;
-    }
-
-    // Skip partner-owned locations
-    if (location.ownerTenantPartnerId != null) return;
-
-    // if OCPI is disabled for the parent location, don't broadcast
-    if (location.disableOCPI === true) {
-      logDbBroadcast(
-        this._logger,
-        'debug',
-        'Connector Tariff change with OCPI disabled, skipping broadcast.',
-        event,
-      );
-      return;
-    }
-
-    // EVSE hidden from OCPI (REMOVED) or not live yet (PLANNED): tariff PATCHes
-    // on it are pointless, and the Gireve one carries a computed EVSE status
-    // that would bring it back
-    if (ocpiStatusOverride(row.Evse?.ocpiStatus)) {
-      logDbBroadcast(
-        this._logger,
-        'debug',
-        `Connector Tariff change on EVSE with ocpiStatus ${row.Evse?.ocpiStatus}, skipping broadcast.`,
-        event,
-      );
-      return;
-    }
-
+    const target = await this.tariffBroadcastTarget(
+      payload.connectorId,
+      payload.tariff_ids,
+      event,
+    );
+    if (!target) return;
+    const { row, locationId, evseTypeId, tariffIds } = target;
     const tenant = payload.tenant;
-    const locationId = OWN_LOCATION_OCPI_ID(location);
-    // Tariffs with no OCPI id are left out (and logged): the valid ones still reach partners.
-    const tariffIds =
-      ConnectorMapper.publishedTariffIds(row.id, row.tariffs) ??
-      payload.tariff_ids ??
-      [];
-
-    const evseConnectors = row.Evse?.Connectors ?? [];
-    if (evseConnectors.length === 0) return;
-    const evseTypeId = row.Evse?.evseTypeId;
-    if (evseTypeId == null) {
-      this._logger.error(`EVSE type ID not found, cannot broadcast.`);
-      return;
-    }
 
     // broadcast the tariff update for non gireve partners in OCPI specs format
     await this.locationsBroadcaster.broadcastPatchConnectorTariffs(
@@ -653,30 +658,138 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
       new Date(payload.updatedAt ?? row.updatedAt),
     );
 
-    // broadcast the tariff update for gireve partners in Gireve specs format
-    // by sending a patch request to the evse with the new tariff and all the connectors of the evse.
-    // Gireve wants the EVSE status in it: the same one the status push sends
-    // (CHARGING / BLOCKED from the transactions), not one from the connectors only
-    const computed =
-      row.evseId != null
-        ? await this.computeEvseStatus(row.stationId!, row.evseId)
-        : undefined;
-    if (!computed) {
+    // broadcast the tariff update for gireve partners in Gireve specs format:
+    // a PATCH of the EVSE with all its connectors, each with its tariffs, read
+    // when it is sent. One for all the changes of the EVSE within the delay.
+    if (row.evseId == null) {
       this._logger.warn(
-        `No EVSE status for connector ${row.id}, skipping the Gireve tariff PATCH.`,
+        `Connector ${row.id} has no EVSE, skipping the Gireve tariff PATCH.`,
       );
       return;
     }
-    await this.locationsBroadcaster.broadcastPatchConnectorTariffsGireve(
-      tenant!,
-      locationId,
-      row.stationId!,
-      evseTypeId,
-      evseConnectors as unknown as ConnectorDto[],
-      row.id!,
-      tariffIds,
-      new Date(payload.updatedAt ?? row.updatedAt),
-      computed.status,
+    this.evseStatusPushState.schedule(
+      gireveTariffTimerKey(row.stationId!, row.evseId),
+      GIREVE_TARIFF_PATCH_DELAY_MS,
+      () => this.pushGireveTariffs(tenant!, row.stationId!, row.id, tariffIds),
     );
+  }
+
+  /**
+   * The Gireve tariff PATCH of the EVSE of a connector, from the DB as it is
+   * now. In the station queue: it carries the EVSE status (Gireve wants it),
+   * computed like the status push (CHARGING / BLOCKED from the transactions),
+   * and must not overtake a newer status PATCH.
+   */
+  private async pushGireveTariffs(
+    tenant: TenantDto,
+    stationId: string,
+    connectorId: number,
+    fallbackTariffIds: string[],
+  ): Promise<void> {
+    await this.evseStatusPushState.runExclusive(stationId, async () => {
+      const target = await this.tariffBroadcastTarget(
+        connectorId,
+        fallbackTariffIds,
+      );
+      if (!target) return;
+      const { row, locationId, evseTypeId, tariffIds, evseConnectors } = target;
+      const computed =
+        row.evseId != null
+          ? await this.computeEvseStatus(row.stationId!, row.evseId)
+          : undefined;
+      if (!computed) {
+        this._logger.warn(
+          `No EVSE status for connector ${row.id}, skipping the Gireve tariff PATCH.`,
+        );
+        return;
+      }
+      await this.locationsBroadcaster.broadcastPatchConnectorTariffsGireve(
+        tenant,
+        locationId,
+        row.stationId!,
+        evseTypeId,
+        evseConnectors as unknown as ConnectorDto[],
+        row.id,
+        tariffIds,
+        // now: it carries the status too, which must not look older than the
+        // last status PATCH
+        new Date(),
+        computed.status,
+      );
+    });
+  }
+
+  /**
+   * The connector, its EVSE and location, when its tariffs are to be
+   * published: our location, OCPI enabled, EVSE not REMOVED / PLANNED.
+   */
+  private async tariffBroadcastTarget(
+    connectorId: number,
+    fallbackTariffIds: string[] | undefined,
+    event?: IDtoEvent<ConnectorTariffNotifyPayload>,
+  ) {
+    //query to get the connector and the tariffs and evse with all the connectors (for gireve receiver)
+    const connector = await this.ocpiGraphqlClient.request<
+      GetOwnConnectorForTariffBroadcastQueryResult,
+      GetOwnConnectorForTariffBroadcastQueryVariables
+    >(GET_OWN_CONNECTOR_FOR_TARIFF_BROADCAST_QUERY, { connectorId });
+
+    const row = connector.Connectors_by_pk;
+    if (!row) return undefined;
+
+    const location = row.ChargingStation?.Location;
+    if (!location) {
+      this._logger.warn(
+        `Connector ${connectorId} has no Location, skipping tariff broadcast.`,
+      );
+      return undefined;
+    }
+
+    // Skip partner-owned locations
+    if (location.ownerTenantPartnerId != null) return undefined;
+
+    // if OCPI is disabled for the parent location, don't broadcast
+    if (location.disableOCPI === true) {
+      logDbBroadcast(
+        this._logger,
+        'debug',
+        'Connector Tariff change with OCPI disabled, skipping broadcast.',
+        event ?? { connectorId },
+      );
+      return undefined;
+    }
+
+    // EVSE hidden from OCPI (REMOVED) or not live yet (PLANNED): tariff PATCHes
+    // on it are pointless, and the Gireve one carries a computed EVSE status
+    // that would bring it back
+    if (ocpiStatusOverride(row.Evse?.ocpiStatus)) {
+      logDbBroadcast(
+        this._logger,
+        'debug',
+        `Connector Tariff change on EVSE with ocpiStatus ${row.Evse?.ocpiStatus}, skipping broadcast.`,
+        event ?? { connectorId },
+      );
+      return undefined;
+    }
+
+    const evseConnectors = row.Evse?.Connectors ?? [];
+    if (evseConnectors.length === 0) return undefined;
+    const evseTypeId = row.Evse?.evseTypeId;
+    if (evseTypeId == null) {
+      this._logger.error(`EVSE type ID not found, cannot broadcast.`);
+      return undefined;
+    }
+
+    return {
+      row,
+      locationId: OWN_LOCATION_OCPI_ID(location),
+      evseTypeId,
+      evseConnectors,
+      // Tariffs with no OCPI id are left out (and logged): the valid ones still reach partners.
+      tariffIds:
+        ConnectorMapper.publishedTariffIds(row.id, row.tariffs) ??
+        fallbackTariffIds ??
+        [],
+    };
   }
 }

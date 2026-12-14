@@ -4,8 +4,8 @@
 
 /**
  * EvseStatusPushState: the per-station queue that makes a later EVSE status
- * recompute read the DB after the earlier one has pushed, and the record of
- * the last status every partner acknowledged.
+ * recompute read the DB after the earlier one has pushed, the record of the
+ * last status each partner acknowledged, and the timers of later recomputes.
  */
 
 import 'reflect-metadata';
@@ -79,25 +79,136 @@ describe('EvseStatusPushState.runExclusive', () => {
 
 describe('EvseStatusPushState last status sent', () => {
   const path = '/FR/ZET/FR*ZET*P000880/24BZ4404C::1';
+  const GIREVE = 17;
+  const OTHER = 23;
 
-  it('remembers the last status per PATCH path', () => {
+  it('remembers the last status per partner and PATCH path', () => {
     const state = new EvseStatusPushState();
 
-    expect(state.isAlreadySent(path, EvseStatus.CHARGING)).toBe(false);
-    state.recordSent(path, EvseStatus.CHARGING);
-    expect(state.isAlreadySent(path, EvseStatus.CHARGING)).toBe(true);
-    expect(state.isAlreadySent(path, EvseStatus.BLOCKED)).toBe(false);
+    expect(state.isAlreadySent(GIREVE, path, EvseStatus.CHARGING)).toBe(false);
+    state.recordSent(GIREVE, path, EvseStatus.CHARGING);
+    expect(state.isAlreadySent(GIREVE, path, EvseStatus.CHARGING)).toBe(true);
+    expect(state.isAlreadySent(GIREVE, path, EvseStatus.BLOCKED)).toBe(false);
     expect(
-      state.isAlreadySent(`${path.slice(0, -1)}2`, EvseStatus.CHARGING),
+      state.isAlreadySent(GIREVE, `${path.slice(0, -1)}2`, EvseStatus.CHARGING),
     ).toBe(false);
+    // another partner has not got it
+    expect(state.isAlreadySent(OTHER, path, EvseStatus.CHARGING)).toBe(false);
   });
 
-  it('forgets a status, so the next recompute sends it again', () => {
+  it('forgets a status for one partner only', () => {
     const state = new EvseStatusPushState();
-    state.recordSent(path, EvseStatus.BLOCKED);
+    state.recordSent(GIREVE, path, EvseStatus.BLOCKED);
+    state.recordSent(OTHER, path, EvseStatus.BLOCKED);
 
-    state.forget(path);
+    state.forget(OTHER, path);
 
-    expect(state.isAlreadySent(path, EvseStatus.BLOCKED)).toBe(false);
+    expect(state.isAlreadySent(GIREVE, path, EvseStatus.BLOCKED)).toBe(true);
+    expect(state.isAlreadySent(OTHER, path, EvseStatus.BLOCKED)).toBe(false);
+  });
+});
+
+describe('EvseStatusPushState.schedule', () => {
+  let state: EvseStatusPushState;
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    state = new EvseStatusPushState();
+  });
+  afterEach(() => {
+    state.cancelAll();
+    jest.useRealTimers();
+  });
+
+  it('runs the task after the delay', async () => {
+    const task = jest.fn(async () => undefined);
+
+    state.schedule('status ST1 5', 120_000, task);
+    await jest.advanceTimersByTimeAsync(119_999);
+    expect(task).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+
+    expect(task).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps one timer per key, the one that fires first', async () => {
+    const early = jest.fn(async () => undefined);
+    const late = jest.fn(async () => undefined);
+    const earlier = jest.fn(async () => undefined);
+
+    state.schedule('status ST1 5', 65_000, early);
+    // later: covered by the run already due
+    state.schedule('status ST1 5', 120_000, late);
+    await jest.advanceTimersByTimeAsync(1_000);
+    // sooner: replaces it
+    state.schedule('status ST1 5', 10_000, earlier);
+    await jest.advanceTimersByTimeAsync(200_000);
+
+    expect(earlier).toHaveBeenCalledTimes(1);
+    expect(early).not.toHaveBeenCalled();
+    expect(late).not.toHaveBeenCalled();
+  });
+
+  it('gives a burst of events a single run', async () => {
+    const task = jest.fn(async () => undefined);
+
+    for (let i = 0; i < 12; i++) {
+      state.schedule('gireve-tariff ST1 5', 5_000, task);
+      await jest.advanceTimersByTimeAsync(100);
+    }
+    await jest.advanceTimersByTimeAsync(5_000);
+
+    expect(task).toHaveBeenCalledTimes(1);
+  });
+
+  it('can schedule again once the timer has fired', async () => {
+    const task = jest.fn(async () => undefined);
+
+    state.schedule('status ST1 5', 1_000, task);
+    await jest.advanceTimersByTimeAsync(1_000);
+    state.schedule('status ST1 5', 1_000, task);
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    expect(task).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps other keys apart', async () => {
+    const evse5 = jest.fn(async () => undefined);
+    const evse6 = jest.fn(async () => undefined);
+
+    state.schedule('status ST1 5', 1_000, evse5);
+    state.schedule('status ST1 6', 60_000, evse6);
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    expect(evse5).toHaveBeenCalledTimes(1);
+    expect(evse6).not.toHaveBeenCalled();
+  });
+
+  it('cancel and cancelAll drop pending runs', async () => {
+    const a = jest.fn(async () => undefined);
+    const b = jest.fn(async () => undefined);
+
+    state.schedule('status ST1 5', 1_000, a);
+    state.schedule('status ST1 6', 1_000, b);
+    state.cancel('status ST1 5');
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(a).not.toHaveBeenCalled();
+    expect(b).toHaveBeenCalledTimes(1);
+
+    state.schedule('status ST1 5', 1_000, a);
+    state.cancelAll();
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(a).not.toHaveBeenCalled();
+  });
+
+  it('drops a failed task without an unhandled rejection', async () => {
+    const task = jest.fn(async () => {
+      throw new Error('hasura down');
+    });
+
+    state.schedule('status ST1 5', 1_000, task);
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    expect(task).toHaveBeenCalledTimes(1);
   });
 });

@@ -34,7 +34,10 @@ import {
 } from '../graphql/index.js';
 import type { PaginatedParams } from './param/PaginatedParams.js';
 import type { ZodTypeAny } from 'zod';
-import { PartnerMtlsCertificateService } from '../util/PartnerMtlsCertificateService.js';
+import {
+  PARTNER_SOCKET_TIMEOUT_MS,
+  PartnerMtlsCertificateService,
+} from '../util/PartnerMtlsCertificateService.js';
 import {
   handleHttpMethodForPartner,
   shouldBroadcastToPartner,
@@ -96,6 +99,15 @@ export interface BroadcastParams<T extends ZodTypeAny> {
    */
   onRequestFailed?: (
     partner: TenantPartnersListQueryResult['TenantPartners'][number],
+  ) => void;
+  /**
+   * Called for each partner that answered, with its response (whose OCPI
+   * status_code may still be an error), so a caller can track partners one by
+   * one.
+   */
+  onRequestSucceeded?: (
+    partner: TenantPartnersListQueryResult['TenantPartners'][number],
+    response: unknown,
   ) => void;
 }
 
@@ -428,6 +440,7 @@ export abstract class BaseClientApi {
       ocpiToPartyId,
       gireveRetry = true,
       onRequestFailed,
+      onRequestSucceeded,
     } = params;
     this.logger.info(
       `Broadcasting to clients for ${moduleId}_${interfaceRole}`,
@@ -496,6 +509,7 @@ export abstract class BaseClientApi {
           ocpiToPartyId ?? undefined,
         );
         responses.push(response);
+        onRequestSucceeded?.(partner, response);
 
         // An HTTP 2xx can carry an OCPI error status_code: the partner is up but rejected the
         // body. It is not retried (the same body would be rejected again), only logged.
@@ -685,6 +699,11 @@ export abstract class BaseClientApi {
   }
 
   private initRestClient() {
-    this.restClient = new RestClient(`CitrineOS OCPI ${this.CONTROLLER_PATH}`);
+    this.restClient = new RestClient(
+      `CitrineOS OCPI ${this.CONTROLLER_PATH}`,
+      undefined,
+      undefined,
+      { socketTimeout: PARTNER_SOCKET_TIMEOUT_MS },
+    );
   }
 }
