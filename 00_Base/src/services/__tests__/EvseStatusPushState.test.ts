@@ -201,6 +201,20 @@ describe('EvseStatusPushState.schedule', () => {
     expect(a).not.toHaveBeenCalled();
   });
 
+  it('reset drops the timers and the record of what was sent', async () => {
+    const task = jest.fn(async () => undefined);
+    state.schedule('status ST1 5', 1_000, task);
+    state.recordSent(17, '/FR/ZET/42/ST1::1', EvseStatus.CHARGING);
+
+    state.reset();
+    await jest.advanceTimersByTimeAsync(1_000);
+
+    expect(task).not.toHaveBeenCalled();
+    expect(
+      state.isAlreadySent(17, '/FR/ZET/42/ST1::1', EvseStatus.CHARGING),
+    ).toBe(false);
+  });
+
   it('drops a failed task without an unhandled rejection', async () => {
     const task = jest.fn(async () => {
       throw new Error('hasura down');

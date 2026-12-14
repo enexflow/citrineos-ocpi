@@ -73,6 +73,9 @@ jest.mock('@citrineos/ocpi-base', () => {
       this._logger = logger;
       receiver.module = this;
     }
+    // subscribe / unsubscribe the receiver: nothing to do here
+    async initHandlers(): Promise<void> {}
+    async stopHandlers(): Promise<void> {}
   }
 
   class RabbitMqDtoReceiver {
@@ -845,6 +848,88 @@ describe('LocationsModule EVSE ocpiStatus', () => {
         await mod.handleConnectorUpdate(connectorEvent(false));
         await jest.advanceTimersByTimeAsync(10 * 60_000);
 
+        expect(pushed()).toEqual(['AVAILABLE']);
+      });
+    });
+
+    // the Server calls stopHandlers when this pod stops being the leader, and
+    // initHandlers when it leads again
+    describe('losing the leadership', () => {
+      beforeEach(() => {
+        jest.useFakeTimers();
+        connectorStatus = 'Occupied';
+      });
+
+      it('drops the pending BLOCKED recheck and retry', async () => {
+        (
+          mod.evseActivityService.findBlockedConnectors as jest.Mock
+        ).mockResolvedValue({
+          ids: new Set(),
+          recheckAt: new Date(Date.now() + 120_000),
+        });
+        broadcaster.broadcastPatchEvseStatus.mockResolvedValueOnce(false);
+        await mod.handleConnectorUpdate(connectorEvent());
+
+        await mod.stopHandlers();
+        await jest.advanceTimersByTimeAsync(60 * 60_000);
+
+        expect(pushed()).toEqual(['AVAILABLE']);
+      });
+
+      it('forgets what it sent, so it sends again once it leads again', async () => {
+        mod.evseStatusPushState.recordSent(
+          17,
+          '/FR/ZET/42/ST1::1',
+          'CHARGING' as any,
+        );
+
+        await mod.stopHandlers();
+
+        expect(
+          mod.evseStatusPushState.isAlreadySent(
+            17,
+            '/FR/ZET/42/ST1::1',
+            'CHARGING' as any,
+          ),
+        ).toBe(false);
+      });
+
+      it('an event still in flight sends nothing, until it leads again', async () => {
+        await mod.stopHandlers();
+        await mod.handleConnectorUpdate(connectorEvent());
+        expect(pushed()).toEqual([]);
+
+        await mod.initHandlers();
+        await mod.handleConnectorUpdate(connectorEvent());
+        expect(pushed()).toEqual(['AVAILABLE']);
+      });
+
+      it('a push running when it is demoted schedules nothing', async () => {
+        (
+          mod.evseActivityService.findBlockedConnectors as jest.Mock
+        ).mockResolvedValue({
+          ids: new Set(),
+          recheckAt: new Date(Date.now() + 120_000),
+        });
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        broadcaster.broadcastPatchEvseStatus.mockImplementationOnce(
+          async () => {
+            await held;
+            return false;
+          },
+        );
+        const running = mod.handleConnectorUpdate(connectorEvent());
+        await jest.advanceTimersByTimeAsync(0);
+
+        await mod.stopHandlers();
+        const schedule = jest.spyOn(mod.evseStatusPushState, 'schedule');
+        release();
+        await running;
+        await jest.advanceTimersByTimeAsync(60 * 60_000);
+
+        // no timer left behind for the retry or the recheck
+        expect(schedule).not.toHaveBeenCalled();
         expect(pushed()).toEqual(['AVAILABLE']);
       });
     });

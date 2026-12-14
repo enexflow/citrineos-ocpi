@@ -137,6 +137,9 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     super(config, new RabbitMqDtoReceiver(config, logger), logger);
   }
 
+  /** set by stopHandlers / shutdown: this pod no longer pushes EVSE status */
+  private stopped = false;
+
   getController(): any {
     return LocationsModuleApi;
   }
@@ -149,8 +152,29 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
 
   async shutdown(): Promise<void> {
     this._logger.info('Shutting down Locations Module...');
-    this.evseStatusPushState.cancelAll();
+    this.stopped = true;
+    this.evseStatusPushState.reset();
     await super.shutdown();
+  }
+
+  /**
+   * Event handlers and the EVSE status timers run together: only on the
+   * leader.
+   */
+  async initHandlers(): Promise<void> {
+    this.stopped = false;
+    await super.initHandlers();
+  }
+
+  /**
+   * No longer the leader: drop the timers (BLOCKED recheck, retry, Gireve
+   * tariff batch) and the record of what was sent, and let a push already
+   * queued or an event already in flight send nothing more.
+   */
+  async stopHandlers(): Promise<void> {
+    this.stopped = true;
+    this.evseStatusPushState.reset();
+    await super.stopHandlers();
   }
 
   @AsDtoEventHandler(
@@ -313,6 +337,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     await this.evseStatusPushState.runExclusive(
       evseDto.stationId!,
       async () => {
+        if (this.stopped) return;
         const chargingStationResponse = await this.ocpiGraphqlClient.request<
           GetChargingStationByIdQueryResult,
           GetChargingStationByIdQueryVariables
@@ -478,6 +503,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     retry = 0,
   ): Promise<void> {
     await this.evseStatusPushState.runExclusive(stationId, async () => {
+      if (this.stopped) return;
       const timerKey = statusTimerKey(stationId, evseDbId);
       const computed = await this.computeEvseStatus(stationId, evseDbId);
       if (!computed) {
@@ -500,6 +526,8 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
           status,
         );
 
+      // demoted while this push ran: the new leader takes over
+      if (this.stopped) return;
       if (!acknowledged && retry < MAX_STATUS_RETRIES) {
         this.evseStatusPushState.schedule(timerKey, STATUS_RETRY_DELAY_MS, () =>
           this.pushEvseStatus(
@@ -667,6 +695,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
       );
       return;
     }
+    if (this.stopped) return;
     this.evseStatusPushState.schedule(
       gireveTariffTimerKey(row.stationId!, row.evseId),
       GIREVE_TARIFF_PATCH_DELAY_MS,
@@ -687,6 +716,7 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     fallbackTariffIds: string[],
   ): Promise<void> {
     await this.evseStatusPushState.runExclusive(stationId, async () => {
+      if (this.stopped) return;
       const target = await this.tariffBroadcastTarget(
         connectorId,
         fallbackTariffIds,
