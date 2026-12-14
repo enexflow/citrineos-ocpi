@@ -397,6 +397,15 @@ export { CredentialsService } from './services/CredentialsService.js';
 export { TokensService } from './services/TokensService.js';
 // export { TokensAdminService } from './services/TokensAdminService.js';
 export { LocationsService } from './services/LocationsService.js';
+export { EvseStatusPushState } from './services/EvseStatusPushState.js';
+export {
+  EvseActivityService,
+  PLUGGED_IN_BLOCKED_AFTER_MS,
+} from './services/EvseActivityService.js';
+export type {
+  BlockedConnectors,
+  StationActivityInput,
+} from './services/EvseActivityService.js';
 export { buildOurLocationsWhere } from './services/ourLocationsWhere.js';
 export { LocationReceiverService } from './services/LocationReceiverService.js';
 export { LocationsPullService } from './services/LocationsPullService.js';
