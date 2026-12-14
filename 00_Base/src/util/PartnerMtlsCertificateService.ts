@@ -15,13 +15,6 @@ import { Logger } from 'tslog';
 import type { OcpiConfig } from '../config/ocpi.types.js';
 import { OcpiConfigToken } from '../config/ocpi.types.js';
 
-/**
- * Socket inactivity timeout of partner requests. Without it a partner that
- * accepts the connection but never answers holds the caller for good (e.g.
- * the per-station queue of the EVSE status push).
- */
-export const PARTNER_SOCKET_TIMEOUT_MS = 60_000;
-
 const DEFAULT_CACHE_TTL_SECONDS = 900;
 
 export interface PartnerMtlsSecretPayload {
@@ -97,13 +90,9 @@ export class PartnerMtlsCertificateService {
     if (!agent) {
       throw new Error(`No mTLS agent available for secret ARN: ${arn}`);
     }
-    const client = new RestClient(
-      userAgent,
-      undefined,
-      [new MtlsAgentRequestHandler(agent)],
-      // same as the plain partner client (BaseClientApi)
-      { socketTimeout: PARTNER_SOCKET_TIMEOUT_MS },
-    );
+    const client = new RestClient(userAgent, undefined, [
+      new MtlsAgentRequestHandler(agent),
+    ]);
     this.restClientCache.set(cacheKey, client);
     return client;
   }

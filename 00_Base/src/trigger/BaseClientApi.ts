@@ -34,10 +34,7 @@ import {
 } from '../graphql/index.js';
 import type { PaginatedParams } from './param/PaginatedParams.js';
 import type { ZodTypeAny } from 'zod';
-import {
-  PARTNER_SOCKET_TIMEOUT_MS,
-  PartnerMtlsCertificateService,
-} from '../util/PartnerMtlsCertificateService.js';
+import { PartnerMtlsCertificateService } from '../util/PartnerMtlsCertificateService.js';
 import {
   handleHttpMethodForPartner,
   shouldBroadcastToPartner,
@@ -699,11 +696,6 @@ export abstract class BaseClientApi {
   }
 
   private initRestClient() {
-    this.restClient = new RestClient(
-      `CitrineOS OCPI ${this.CONTROLLER_PATH}`,
-      undefined,
-      undefined,
-      { socketTimeout: PARTNER_SOCKET_TIMEOUT_MS },
-    );
+    this.restClient = new RestClient(`CitrineOS OCPI ${this.CONTROLLER_PATH}`);
   }
 }
