@@ -7,7 +7,9 @@
  * still plugged in after its charge, or a transaction that never started.
  * OCPP 2.0.1 also reports Occupied for a car plugged in a few seconds before
  * its transaction starts: the station history (StatusNotifications) says how
- * long the car has been there.
+ * long the car has been there. A car whose charge ended since its plug-in is
+ * BLOCKED at once (live test 2026-12-14: a 52 s charge went
+ * CHARGING -> AVAILABLE -> BLOCKED).
  */
 
 // @zetra/citrineos-base is ESM-only and Jest's CJS runtime cannot parse it
@@ -53,7 +55,12 @@ const station = (
   ...overrides,
 });
 
-type Report = { connectorStatus: string; createdAt: string };
+type Report = {
+  connectorStatus: string;
+  createdAt: string;
+  timestamp?: string | null;
+};
+type Ended = { endTime: string | null };
 
 describe('EvseActivityService.findBlockedConnectors', () => {
   let request: jest.Mock;
@@ -61,12 +68,21 @@ describe('EvseActivityService.findBlockedConnectors', () => {
   let service: EvseActivityService;
   // newest first, as the query orders them
   let history: Report[];
+  // the EVSE's last ended transaction, if any
+  let lastEnded: Ended[];
+  const txLookups = () =>
+    request.mock.calls.filter(([q]) =>
+      (q as string).includes('GetEvseLastEndedTransaction'),
+    );
 
   beforeEach(() => {
     history = [];
+    lastEnded = [];
     request = jest.fn(async (query: string) => {
       if (query.includes('GetConnectorRecentStatuses'))
         return { StatusNotifications: history };
+      if (query.includes('GetEvseLastEndedTransaction'))
+        return { Transactions: lastEnded };
       throw new Error(`unexpected query ${query}`);
     });
     logger = new Logger({ type: 'hidden' });
@@ -91,6 +107,8 @@ describe('EvseActivityService.findBlockedConnectors', () => {
       expect.stringContaining('GetConnectorRecentStatuses'),
       { stationId: '24BZ4404C', evseId: 1, connectorId: 1, limit: 20 },
     );
+    // past the delay: no need to know about the last charge
+    expect(txLookups()).toHaveLength(0);
   });
 
   it('not yet BLOCKED: plugged in 10 s ago, rechecked when the 2 minutes are up', async () => {
@@ -105,6 +123,106 @@ describe('EvseActivityService.findBlockedConnectors', () => {
     expect(result.recheckAt).toEqual(
       new Date(NOW.getTime() - 10_000 + PLUGGED_IN_BLOCKED_AFTER_MS),
     );
+    // asked with the EVSE DB id, as Transactions.evseId
+    expect(request).toHaveBeenCalledWith(
+      expect.stringContaining('GetEvseLastEndedTransaction'),
+      { stationId: '24BZ4404C', evseId: 5 },
+    );
+  });
+
+  it('BLOCKED at once: a charge ended since the plug-in, under 2 minutes', async () => {
+    history = [
+      { connectorStatus: 'Occupied', createdAt: ago(52_000) },
+      { connectorStatus: 'Available', createdAt: ago(5 * MIN) },
+    ];
+    lastEnded = [{ endTime: ago(1_000) }];
+
+    const result = await service.findBlockedConnectors([station()], NOW);
+
+    expect(result.ids).toEqual(new Set([11]));
+    expect(result.recheckAt).toBeUndefined();
+  });
+
+  it('not BLOCKED by the previous car: its charge ended before the plug-in', async () => {
+    history = [
+      { connectorStatus: 'Occupied', createdAt: ago(20_000) },
+      { connectorStatus: 'Available', createdAt: ago(MIN) },
+    ];
+    lastEnded = [{ endTime: ago(3 * MIN) }];
+
+    const result = await service.findBlockedConnectors([station()], NOW);
+
+    expect(result.ids).toEqual(new Set());
+    expect(result.recheckAt).toEqual(
+      new Date(NOW.getTime() - 20_000 + PLUGGED_IN_BLOCKED_AFTER_MS),
+    );
+  });
+
+  it('compares the end of the charge with the station time of the plug-in', async () => {
+    // station clock 30 s behind ours: received 40 s ago, stamped 70 s ago
+    history = [
+      {
+        connectorStatus: 'Occupied',
+        createdAt: ago(40_000),
+        timestamp: ago(70_000),
+      },
+    ];
+    // ended 50 s ago by the station clock: 20 s after the plug-in, although
+    // before our receive time of it
+    lastEnded = [{ endTime: ago(50_000) }];
+
+    expect(await service.findBlockedConnectorIds([station()], NOW)).toEqual(
+      new Set([11]),
+    );
+
+    // and the other way round: a station 30 s ahead, the previous car's
+    // charge ended 10 s before the plug-in by the station clock
+    history = [
+      {
+        connectorStatus: 'Occupied',
+        createdAt: ago(40_000),
+        timestamp: ago(10_000),
+      },
+    ];
+    lastEnded = [{ endTime: ago(20_000) }];
+
+    expect(await service.findBlockedConnectorIds([station()], NOW)).toEqual(
+      new Set(),
+    );
+  });
+
+  it('no station timestamp: compares with our receive time', async () => {
+    history = [
+      { connectorStatus: 'Occupied', createdAt: ago(40_000), timestamp: null },
+    ];
+    lastEnded = [{ endTime: ago(30_000) }];
+
+    expect(await service.findBlockedConnectorIds([station()], NOW)).toEqual(
+      new Set([11]),
+    );
+
+    lastEnded = [{ endTime: ago(50_000) }];
+    expect(await service.findBlockedConnectorIds([station()], NOW)).toEqual(
+      new Set(),
+    );
+  });
+
+  it('last charge lookup fails: the 2-minute rule still applies', async () => {
+    history = [{ connectorStatus: 'Occupied', createdAt: ago(30_000) }];
+    request.mockImplementation(async (query: string) => {
+      if (query.includes('GetConnectorRecentStatuses'))
+        return { StatusNotifications: history };
+      throw new Error('hasura down');
+    });
+    const warn = jest.spyOn(logger, 'warn');
+
+    const result = await service.findBlockedConnectors([station()], NOW);
+
+    expect(result.ids).toEqual(new Set());
+    expect(result.recheckAt).toEqual(
+      new Date(NOW.getTime() - 30_000 + PLUGGED_IN_BLOCKED_AFTER_MS),
+    );
+    expect(warn).toHaveBeenCalled();
   });
 
   it('counts from the plug-in, not from the last repeated Occupied', async () => {
@@ -200,14 +318,18 @@ describe('EvseActivityService.findBlockedConnectors', () => {
 
   it('several stations: one lookup per candidate connector, earliest recheck', async () => {
     request.mockImplementation(
-      async (_query: string, vars: { stationId: string }) => ({
-        StatusNotifications:
-          vars.stationId === 'A'
-            ? [{ connectorStatus: 'Occupied', createdAt: ago(10 * MIN) }]
-            : vars.stationId === 'B'
-              ? [{ connectorStatus: 'Occupied', createdAt: ago(60_000) }]
-              : [{ connectorStatus: 'Occupied', createdAt: ago(30_000) }],
-      }),
+      async (query: string, vars: { stationId: string }) => {
+        if (query.includes('GetEvseLastEndedTransaction'))
+          return { Transactions: [] };
+        return {
+          StatusNotifications:
+            vars.stationId === 'A'
+              ? [{ connectorStatus: 'Occupied', createdAt: ago(10 * MIN) }]
+              : vars.stationId === 'B'
+                ? [{ connectorStatus: 'Occupied', createdAt: ago(60_000) }]
+                : [{ connectorStatus: 'Occupied', createdAt: ago(30_000) }],
+        };
+      },
     );
 
     const result = await service.findBlockedConnectors(
@@ -215,7 +337,9 @@ describe('EvseActivityService.findBlockedConnectors', () => {
       NOW,
     );
 
-    expect(request).toHaveBeenCalledTimes(3);
+    // 3 histories, then the last charge of B and C only (A is past 2 min)
+    expect(request).toHaveBeenCalledTimes(5);
+    expect(txLookups().map(([, v]) => v.stationId)).toEqual(['B', 'C']);
     // all three stations use connector 11: only A has passed 2 minutes
     expect(result.ids).toEqual(new Set([11]));
     // B is due first (plugged in 60 s ago)

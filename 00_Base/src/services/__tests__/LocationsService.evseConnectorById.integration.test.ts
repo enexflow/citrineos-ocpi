@@ -226,7 +226,8 @@ describe('LocationsService.getEvseById / getConnectorById', () => {
                 '2026-12-10T13:43:11Z', ${endTime ? `'${endTime}'` : 'NULL'}, now(), now()
          FROM "Evses" WHERE id = ${EVSE_DB_ID}`,
       );
-    // createdAt (our receive time) is what the plugged-in delay reads
+    // createdAt (our receive time) is what the plugged-in delay reads,
+    // timestamp (the station's) what the end of a charge is compared with
     const statusNotification = (status: string, minutesAgo: number) =>
       stack.sequelize.query(
         `INSERT INTO "StatusNotifications"
@@ -271,6 +272,14 @@ describe('LocationsService.getEvseById / getConnectorById', () => {
       // the location itself carries the same EVSE status
       const location = await service.getLocationById(locationId, headers);
       expect(location.data?.evses?.[0]?.status).toBe(EvseStatus.BLOCKED);
+    });
+
+    it('BLOCKED at once after a short charge, cable still plugged in', async () => {
+      // plugged in 1 min ago, charged, stopped 30 s ago: under 2 minutes
+      await statusNotification('Occupied', 1);
+      await transaction(false, new Date(Date.now() - 30_000).toISOString());
+
+      expect(await evseStatus()).toBe(EvseStatus.BLOCKED);
     });
 
     it('BLOCKED when a car waits more than 2 minutes and no transaction starts', async () => {
