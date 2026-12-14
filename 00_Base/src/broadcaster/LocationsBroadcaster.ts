@@ -215,6 +215,9 @@ export class LocationsBroadcaster extends BaseBroadcaster {
       typeof OcpiEmptyResponseSchema
     >['partnerFilter'],
   ): Promise<boolean> {
+    // a failed partner is missing from the responses: [].every() would say
+    // all acknowledged, and Locations pushes have no retry outbox
+    let anyRequestFailed = false;
     try {
       const responses = await this.locationsClientApi.broadcastToClients({
         cpoCountryCode: tenant.countryCode!,
@@ -226,12 +229,18 @@ export class LocationsBroadcaster extends BaseBroadcaster {
         body: evseData,
         path: path,
         partnerFilter,
+        onRequestFailed: () => {
+          anyRequestFailed = true;
+        },
       });
-      // true when every partner that answered acknowledged with 1000
-      return responses.every(
-        (r) =>
-          (r as { status_code?: unknown } | undefined)?.status_code ===
-          OcpiResponseStatusCode.GenericSuccessCode,
+      // true when every partner was reached and acknowledged with 1000
+      return (
+        !anyRequestFailed &&
+        responses.every(
+          (r) =>
+            (r as { status_code?: unknown } | undefined)?.status_code ===
+            OcpiResponseStatusCode.GenericSuccessCode,
+        )
       );
     } catch (e) {
       this.logger.error(`broadcast${method}Evse failed for ${path}`, e);

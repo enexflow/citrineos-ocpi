@@ -90,6 +90,13 @@ export interface BroadcastParams<T extends ZodTypeAny> {
    * wants the initial (ACTIVE) and final (COMPLETED) session updates retried.
    */
   gireveRetry?: boolean;
+  /**
+   * Called for each partner whose request failed (network, HTTP error, invalid body). Its
+   * response is missing from the returned array, which does not say who was attempted.
+   */
+  onRequestFailed?: (
+    partner: TenantPartnersListQueryResult['TenantPartners'][number],
+  ) => void;
 }
 
 export interface TriggerRequestOptions extends IRequestOptions {
@@ -420,6 +427,7 @@ export abstract class BaseClientApi {
       ocpiToCountryCode,
       ocpiToPartyId,
       gireveRetry = true,
+      onRequestFailed,
     } = params;
     this.logger.info(
       `Broadcasting to clients for ${moduleId}_${interfaceRole}`,
@@ -539,6 +547,7 @@ export abstract class BaseClientApi {
           `request failed for ${partner.countryCode}/${partner.partyId}`,
           e,
         );
+        onRequestFailed?.(partner);
 
         // Best-effort: store failed Gireve pushes in an outbox so a worker can retry them later.
         try {

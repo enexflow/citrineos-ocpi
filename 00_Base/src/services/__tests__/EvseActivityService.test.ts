@@ -31,7 +31,6 @@ const station = (
 ): StationActivityInput => ({
   id: '24BZ4404C',
   activeTransactions: [],
-  lastEndedTransactions: [{ evseId: 5, endTime: ENDED_AT }],
   evses: [
     {
       id: 5,
@@ -47,42 +46,73 @@ const station = (
   ...overrides,
 });
 
+const isLastEndedQuery = (query: string) =>
+  query.includes('GetEvseLastEndedTransaction');
+const isStatusHistoryQuery = (query: string) =>
+  query.includes('GetConnectorStatusChangeSince');
+
 describe('EvseActivityService.findBlockedConnectorIds', () => {
   let request: jest.Mock;
   let logger: Logger<any>;
   let service: EvseActivityService;
+  // DB state: last end of each EVSE, and whether a connector reported
+  // anything but Occupied since
+  let lastEndedAt: string | null;
+  let changedSince: boolean;
 
   beforeEach(() => {
-    request = jest.fn();
+    lastEndedAt = ENDED_AT;
+    changedSince = false;
+    request = jest.fn(async (query: string) => {
+      if (isLastEndedQuery(query)) {
+        return {
+          Transactions: lastEndedAt ? [{ endTime: lastEndedAt }] : [],
+        };
+      }
+      if (isStatusHistoryQuery(query)) {
+        return { StatusNotifications: changedSince ? [{ id: 99 }] : [] };
+      }
+      throw new Error(`unexpected query ${query}`);
+    });
     logger = new Logger({ type: 'hidden' });
     service = new EvseActivityService(logger, { request } as never);
   });
 
-  it('blocked when nothing but Occupied was reported since the last transaction ended', async () => {
-    request.mockResolvedValue({ StatusNotifications: [] });
+  const calls = (match: (q: string) => boolean) =>
+    request.mock.calls.filter(([q]) => match(q)).map(([, v]) => v);
 
+  it('blocked when nothing but Occupied was reported since the last transaction ended', async () => {
     const blocked = await service.findBlockedConnectorIds([station()]);
 
     expect(blocked).toEqual(new Set([11]));
+    // the last transaction of that EVSE, by its DB id
+    expect(calls(isLastEndedQuery)).toEqual([
+      { stationId: '24BZ4404C', evseId: 5 },
+    ]);
     // StatusNotifications holds the OCPP numbers, not the DB ids
-    expect(request).toHaveBeenCalledTimes(1);
-    expect(request.mock.calls[0][1]).toEqual({
-      stationId: '24BZ4404C',
-      evseId: 1,
-      connectorId: 1,
-      since: ENDED_AT,
-    });
+    expect(calls(isStatusHistoryQuery)).toEqual([
+      { stationId: '24BZ4404C', evseId: 1, connectorId: 1, since: ENDED_AT },
+    ]);
   });
 
   it('not blocked when the cable was unplugged since (new car, transaction about to start)', async () => {
-    request.mockResolvedValue({ StatusNotifications: [{ id: 99 }] });
+    changedSince = true;
 
     expect(await service.findBlockedConnectorIds([station()])).toEqual(
       new Set(),
     );
   });
 
-  it('no lookup while a transaction runs on the EVSE (CHARGING)', async () => {
+  it('not blocked, and no history lookup, for an EVSE that never had a transaction', async () => {
+    lastEndedAt = null;
+
+    expect(await service.findBlockedConnectorIds([station()])).toEqual(
+      new Set(),
+    );
+    expect(calls(isStatusHistoryQuery)).toEqual([]);
+  });
+
+  it('no lookup at all while a transaction runs on the EVSE (CHARGING)', async () => {
     const blocked = await service.findBlockedConnectorIds([
       station({ activeTransactions: [{ evseId: 5 }] }),
     ]);
@@ -91,16 +121,7 @@ describe('EvseActivityService.findBlockedConnectorIds', () => {
     expect(request).not.toHaveBeenCalled();
   });
 
-  it('no lookup for an EVSE that never had a transaction', async () => {
-    const blocked = await service.findBlockedConnectorIds([
-      station({ lastEndedTransactions: [] }),
-    ]);
-
-    expect(blocked.size).toBe(0);
-    expect(request).not.toHaveBeenCalled();
-  });
-
-  it('no lookup for a connector that is not Occupied', async () => {
+  it('no lookup at all when no connector is Occupied', async () => {
     const blocked = await service.findBlockedConnectorIds([
       station({}, 'Available'),
     ]);
@@ -119,15 +140,19 @@ describe('EvseActivityService.findBlockedConnectorIds', () => {
     expect(warn).toHaveBeenCalled();
   });
 
-  it('checks every candidate connector of every station', async () => {
-    request.mockImplementation(async (_q: string, v: { stationId: string }) =>
-      v.stationId === 'OTHER'
-        ? { StatusNotifications: [] }
-        : { StatusNotifications: [{ id: 1 }] },
+  it('checks every candidate EVSE of every station', async () => {
+    request.mockImplementation(
+      async (query: string, v: { stationId: string }) => {
+        if (isLastEndedQuery(query)) {
+          return { Transactions: [{ endTime: ENDED_AT }] };
+        }
+        return {
+          StatusNotifications: v.stationId === 'OTHER' ? [] : [{ id: 1 }],
+        };
+      },
     );
     const other = station({
       id: 'OTHER',
-      lastEndedTransactions: [{ evseId: 7, endTime: ENDED_AT }],
       evses: [
         {
           id: 7,
@@ -139,7 +164,7 @@ describe('EvseActivityService.findBlockedConnectorIds', () => {
 
     const blocked = await service.findBlockedConnectorIds([station(), other]);
 
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(calls(isLastEndedQuery)).toHaveLength(2);
     expect(blocked).toEqual(new Set([71]));
   });
 });
