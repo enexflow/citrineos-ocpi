@@ -63,14 +63,6 @@ export const GET_CHARGING_STATION_BY_ID_QUERY = gql`
         connectorId
         evseId
       }
-      lastEndedTransactions: Transactions(
-        where: { isActive: { _eq: false }, endTime: { _is_null: false } }
-        distinct_on: evseId
-        order_by: [{ evseId: asc }, { endTime: desc }]
-      ) {
-        evseId
-        endTime
-      }
       tenant: Tenant {
         partyId
         countryCode

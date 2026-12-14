@@ -244,6 +244,45 @@ describe('LocationsBroadcaster', () => {
           2,
         );
       });
+
+      // broadcastToClients catches a partner's error and leaves it out of its
+      // responses: here the only partner failed, so the responses are empty
+      it('sends again a status a partner failed on, even with no response to check', async () => {
+        mockLocationsClientApi.broadcastToClients
+          .mockImplementationOnce(
+            async (params: { onRequestFailed?: (p: unknown) => void }) => {
+              params.onRequestFailed?.({ id: 17 });
+              return [];
+            },
+          )
+          .mockResolvedValue(ok);
+
+        await send('CHARGING');
+        await send('CHARGING');
+        await send('CHARGING');
+
+        expect(mockLocationsClientApi.broadcastToClients).toHaveBeenCalledTimes(
+          2,
+        );
+      });
+
+      it('sends again when one partner failed and another accepted', async () => {
+        mockLocationsClientApi.broadcastToClients
+          .mockImplementationOnce(
+            async (params: { onRequestFailed?: (p: unknown) => void }) => {
+              params.onRequestFailed?.({ id: 17 });
+              return ok;
+            },
+          )
+          .mockResolvedValue(ok);
+
+        await send('CHARGING');
+        await send('CHARGING');
+
+        expect(mockLocationsClientApi.broadcastToClients).toHaveBeenCalledTimes(
+          2,
+        );
+      });
     });
   });
 
