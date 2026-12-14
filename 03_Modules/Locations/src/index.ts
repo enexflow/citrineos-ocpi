@@ -71,9 +71,17 @@ const RECHECK_MARGIN_MS = 1_000;
 const STATUS_RETRY_DELAY_MS = 65_000;
 /** then the next connector update (15 min TriggerMessage) takes over */
 const MAX_STATUS_RETRIES = 3;
+/**
+ * Tariff changes of one EVSE within this delay give a single Gireve PATCH
+ * (EVSE with all its connectors): a bulk change on N connectors would
+ * otherwise send N PATCHes, all but the first refused (2914).
+ */
+const GIREVE_TARIFF_PATCH_DELAY_MS = 5_000;
 
 const statusTimerKey = (stationId: string, evseDbId: number) =>
   `status ${stationId} ${evseDbId}`;
+const gireveTariffTimerKey = (stationId: string, evseDbId: number) =>
+  `gireve-tariff ${stationId} ${evseDbId}`;
 
 type EvseNotifyPayload = Partial<EvseDto> & {
   tenant?: TenantDto;
@@ -159,9 +167,9 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
   }
 
   /**
-   * No longer the leader: drop the timers (BLOCKED recheck, retry) and the
-   * record of what was sent, and let a push already queued or an event
-   * already in flight send nothing more.
+   * No longer the leader: drop the timers (BLOCKED recheck, retry, Gireve
+   * tariff batch) and the record of what was sent, and let a push already
+   * queued or an event already in flight send nothing more.
    */
   async stopHandlers(): Promise<void> {
     this.stopped = true;
@@ -679,8 +687,20 @@ export class LocationsModule extends AbstractDtoModule implements OcpiModule {
     );
 
     // broadcast the tariff update for gireve partners in Gireve specs format:
-    // a PATCH of the EVSE with all its connectors, each with its tariffs
-    await this.pushGireveTariffs(tenant!, row.stationId!, row.id, tariffIds);
+    // a PATCH of the EVSE with all its connectors, each with its tariffs, read
+    // when it is sent. One for all the changes of the EVSE within the delay.
+    if (row.evseId == null) {
+      this._logger.warn(
+        `Connector ${row.id} has no EVSE, skipping the Gireve tariff PATCH.`,
+      );
+      return;
+    }
+    if (this.stopped) return;
+    this.evseStatusPushState.schedule(
+      gireveTariffTimerKey(row.stationId!, row.evseId),
+      GIREVE_TARIFF_PATCH_DELAY_MS,
+      () => this.pushGireveTariffs(tenant!, row.stationId!, row.id, tariffIds),
+    );
   }
 
   /**
