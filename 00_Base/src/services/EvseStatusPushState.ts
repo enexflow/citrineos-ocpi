@@ -6,25 +6,48 @@ import { Service } from 'typedi';
 import type { EvseStatus } from '../model/EvseStatus.js';
 
 /**
- * Last EVSE status every partner acknowledged, per PATCH path, and a per-key
- * queue. In memory: the OCPI leader is the only consumer. After a restart, the
- * first recompute of each EVSE pushes once.
+ * EVSE status push state of the OCPI leader, the only consumer of the
+ * Locations events, so it lives in memory:
+ *  - the last EVSE status each partner acknowledged, per PATCH path; after a
+ *    restart, the first recompute of each EVSE pushes once;
+ *  - a queue per key (a station), so a later event reads the DB after the
+ *    earlier one has pushed;
+ *  - one pending timer per key, for a recompute due later (BLOCKED after the
+ *    plug-in delay, retry of a rejected PATCH, batched Gireve tariff PATCH).
  */
 @Service()
 export class EvseStatusPushState {
   private readonly lastSent = new Map<string, EvseStatus>();
   private readonly queues = new Map<string, Promise<unknown>>();
+  private readonly timers = new Map<
+    string,
+    { at: number; timer: ReturnType<typeof setTimeout> }
+  >();
 
-  isAlreadySent(path: string, status: EvseStatus): boolean {
-    return this.lastSent.get(path) === status;
+  private static sentKey(partnerId: number | string, path: string): string {
+    return `${partnerId} ${path}`;
   }
 
-  recordSent(path: string, status: EvseStatus): void {
-    this.lastSent.set(path, status);
+  isAlreadySent(
+    partnerId: number | string,
+    path: string,
+    status: EvseStatus,
+  ): boolean {
+    return (
+      this.lastSent.get(EvseStatusPushState.sentKey(partnerId, path)) === status
+    );
   }
 
-  forget(path: string): void {
-    this.lastSent.delete(path);
+  recordSent(
+    partnerId: number | string,
+    path: string,
+    status: EvseStatus,
+  ): void {
+    this.lastSent.set(EvseStatusPushState.sentKey(partnerId, path), status);
+  }
+
+  forget(partnerId: number | string, path: string): void {
+    this.lastSent.delete(EvseStatusPushState.sentKey(partnerId, path));
   }
 
   /**
@@ -41,5 +64,39 @@ export class EvseStatusPushState {
       })
       .catch(() => undefined);
     return run;
+  }
+
+  /**
+   * Runs task in delayMs, unless a timer of the same key already fires
+   * sooner: the task recomputes from the DB, so the earlier run covers the
+   * later need, and a burst of events gives a single run. The task logs its
+   * own errors; a rejection is dropped here.
+   */
+  schedule(key: string, delayMs: number, task: () => Promise<unknown>): void {
+    const at = Date.now() + Math.max(0, delayMs);
+    const pending = this.timers.get(key);
+    if (pending && pending.at <= at) return;
+    if (pending) clearTimeout(pending.timer);
+    const timer = setTimeout(
+      () => {
+        if (this.timers.get(key)?.timer === timer) this.timers.delete(key);
+        task().catch(() => undefined);
+      },
+      Math.max(0, delayMs),
+    );
+    // a pending recompute must not keep the process alive
+    timer.unref?.();
+    this.timers.set(key, { at, timer });
+  }
+
+  cancel(key: string): void {
+    const pending = this.timers.get(key);
+    if (pending) clearTimeout(pending.timer);
+    this.timers.delete(key);
+  }
+
+  cancelAll(): void {
+    for (const { timer } of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
   }
 }

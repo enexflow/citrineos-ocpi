@@ -35,6 +35,11 @@ import { isGirevePartner } from '../util/helpers.js';
 import type { BroadcastParams } from '../trigger/BaseClientApi.js';
 import { EvseStatusPushState } from '../services/EvseStatusPushState.js';
 
+/** OCPI status_code 1000: the partner took the request. */
+const isAcknowledged = (response: unknown): boolean =>
+  (response as { status_code?: unknown } | undefined)?.status_code ===
+  OcpiResponseStatusCode.GenericSuccessCode;
+
 @Service()
 export class LocationsBroadcaster extends BaseBroadcaster {
   constructor(
@@ -125,26 +130,46 @@ export class LocationsBroadcaster extends BaseBroadcaster {
     lastUpdated: Date,
     locationOcpiId: string,
     status: EvseStatus,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (!locationOcpiId) throw new Error('Location ID missing in EVSE data');
     const path = `/${tenant.countryCode}/${tenant.partyId}/${locationOcpiId}/${UID_FORMAT(evseDto.stationId!, evseDto.evseTypeId!)}`;
-    // Gireve allows one request per minute per EVSE (2914 TOO_MANY_REQUESTS)
-    if (this.evseStatusPushState.isAlreadySent(path, status)) {
-      this.logger.debug(
-        `EVSE status ${status} already sent for ${path}, no PATCH`,
-      );
-      return;
-    }
-    const acknowledged = await this.broadcastEvse(
+    // Gireve allows one request per minute per EVSE (2914 TOO_MANY_REQUESTS):
+    // only partners that do not hold this status yet get the PATCH
+    return this.broadcastEvse(
       tenant,
       { status, last_updated: new Date(lastUpdated) },
       HttpMethod.Patch,
       path,
+      (p) => {
+        const alreadySent = this.evseStatusPushState.isAlreadySent(
+          p.id,
+          path,
+          status,
+        );
+        if (alreadySent)
+          this.logger.debug(
+            `EVSE status ${status} already sent to partner ${p.id} for ${path}, no PATCH`,
+          );
+        return !alreadySent;
+      },
+      this.trackStatusPerPartner(path, status),
     );
-    // a rejected PATCH (e.g. 2914) is not retried: forget it so the next
-    // recompute sends it again
-    if (acknowledged) this.evseStatusPushState.recordSent(path, status);
-    else this.evseStatusPushState.forget(path);
+  }
+
+  /**
+   * Records the status for each partner that acknowledged it; forgets it for
+   * the others (rejected, e.g. 2914, or failed), so the next recompute sends
+   * it to them again, and to them only.
+   */
+  private trackStatusPerPartner(
+    path: string,
+    status: EvseStatus,
+  ): (partnerId: number, acknowledged: boolean) => void {
+    return (partnerId, acknowledged) => {
+      if (acknowledged)
+        this.evseStatusPushState.recordSent(partnerId, path, status);
+      else this.evseStatusPushState.forget(partnerId, path);
+    };
   }
 
   async broadcastPatchConnectorTariffs(
@@ -178,7 +203,7 @@ export class LocationsBroadcaster extends BaseBroadcaster {
     // Gireve wants the EVSE status in this PATCH: the caller computes it with
     // the transactions, so it does not bring a charging EVSE back to AVAILABLE
     status: EvseStatus,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const path = `/${tenant.countryCode}/${tenant.partyId}/${locationId}/${UID_FORMAT(stationId, evseId)}`;
     const connectors = evseConnectors
       .map((c) => {
@@ -197,12 +222,15 @@ export class LocationsBroadcaster extends BaseBroadcaster {
       })
       .filter((c): c is ConnectorDTO => c !== undefined);
 
-    await this.broadcastEvse(
+    // same path as the status PATCH: a status push right after has nothing
+    // to send to Gireve (and would get a 2914)
+    return this.broadcastEvse(
       tenant,
       { status, connectors, last_updated: lastUpdated },
       HttpMethod.Patch,
       path,
       (p) => isGirevePartner(p),
+      this.trackStatusPerPartner(path, status),
     );
   }
 
@@ -214,6 +242,7 @@ export class LocationsBroadcaster extends BaseBroadcaster {
     partnerFilter?: BroadcastParams<
       typeof OcpiEmptyResponseSchema
     >['partnerFilter'],
+    onPartnerResult?: (partnerId: number, acknowledged: boolean) => void,
   ): Promise<boolean> {
     // a failed partner is missing from the responses: [].every() would say
     // all acknowledged, and Locations pushes have no retry outbox
@@ -229,19 +258,16 @@ export class LocationsBroadcaster extends BaseBroadcaster {
         body: evseData,
         path: path,
         partnerFilter,
-        onRequestFailed: () => {
+        onRequestFailed: (partner) => {
           anyRequestFailed = true;
+          onPartnerResult?.(partner.id, false);
+        },
+        onRequestSucceeded: (partner, response) => {
+          onPartnerResult?.(partner.id, isAcknowledged(response));
         },
       });
       // true when every partner was reached and acknowledged with 1000
-      return (
-        !anyRequestFailed &&
-        responses.every(
-          (r) =>
-            (r as { status_code?: unknown } | undefined)?.status_code ===
-            OcpiResponseStatusCode.GenericSuccessCode,
-        )
-      );
+      return !anyRequestFailed && responses.every(isAcknowledged);
     } catch (e) {
       this.logger.error(`broadcast${method}Evse failed for ${path}`, e);
       return false;
