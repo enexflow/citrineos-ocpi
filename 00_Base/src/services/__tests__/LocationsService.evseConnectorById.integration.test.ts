@@ -226,13 +226,15 @@ describe('LocationsService.getEvseById / getConnectorById', () => {
                 '2026-12-10T13:43:11Z', ${endTime ? `'${endTime}'` : 'NULL'}, now(), now()
          FROM "Evses" WHERE id = ${EVSE_DB_ID}`,
       );
-    const statusNotification = (status: string, timestamp: string) =>
+    // createdAt (our receive time) is what the plugged-in delay reads
+    const statusNotification = (status: string, minutesAgo: number) =>
       stack.sequelize.query(
         `INSERT INTO "StatusNotifications"
            ("tenantId", "stationId", "evseId", "connectorId", "connectorStatus",
             timestamp, "createdAt", "updatedAt")
          SELECT "tenantId", '${STATION_ID}', ${EVSE_TYPE_ID}, ${OCPP_CONNECTOR_ID}, '${status}',
-                '${timestamp}', now(), now()
+                now() - interval '${minutesAgo} minutes',
+                now() - interval '${minutesAgo} minutes', now()
          FROM "Evses" WHERE id = ${EVSE_DB_ID}`,
       );
     const evseStatus = async () =>
@@ -249,20 +251,21 @@ describe('LocationsService.getEvseById / getConnectorById', () => {
       // one connector in use, the other idle
       await setConnector(CHARGING_CONNECTOR_ID, 'Available');
       await setConnector(REAL_CONNECTOR_ID, 'Occupied');
-      await statusNotification('Available', '2026-12-10T13:00:00Z');
-      await statusNotification('Occupied', '2026-12-10T13:43:11Z');
+      await statusNotification('Available', 120);
     });
 
     it('CHARGING while the transaction runs (Occupied, no Charging status)', async () => {
+      await statusNotification('Occupied', 30);
       await transaction(true, null);
 
       expect(await evseStatus()).toBe(EvseStatus.CHARGING);
     });
 
     it('BLOCKED once it ended with the cable still plugged in', async () => {
-      await transaction(false, '2026-12-10T14:30:00Z');
+      await statusNotification('Occupied', 50);
       // the 15 min TriggerMessage keeps reporting Occupied
-      await statusNotification('Occupied', '2026-12-10T14:45:00Z');
+      await statusNotification('Occupied', 5);
+      await transaction(false, '2026-12-10T14:30:00Z');
 
       expect(await evseStatus()).toBe(EvseStatus.BLOCKED);
       // the location itself carries the same EVSE status
@@ -270,16 +273,32 @@ describe('LocationsService.getEvseById / getConnectorById', () => {
       expect(location.data?.evses?.[0]?.status).toBe(EvseStatus.BLOCKED);
     });
 
-    it('AVAILABLE for a car plugged in after an unplug, transaction not started yet', async () => {
+    it('BLOCKED when a car waits more than 2 minutes and no transaction starts', async () => {
+      await statusNotification('Occupied', 3);
+
+      expect(await evseStatus()).toBe(EvseStatus.BLOCKED);
+    });
+
+    it('AVAILABLE for a car just plugged in, transaction not started yet', async () => {
+      await statusNotification('Occupied', 0.25);
+
+      expect(await evseStatus()).toBe(EvseStatus.AVAILABLE);
+    });
+
+    it('AVAILABLE for a car just plugged in after an unplug', async () => {
+      await statusNotification('Occupied', 60);
       await transaction(false, '2026-12-10T12:00:00Z');
+      await statusNotification('Available', 1);
+      await statusNotification('Occupied', 0.25);
 
       expect(await evseStatus()).toBe(EvseStatus.AVAILABLE);
     });
 
     it('AVAILABLE once unplugged', async () => {
+      await statusNotification('Occupied', 50);
       await transaction(false, '2026-12-10T14:30:00Z');
       await setConnector(REAL_CONNECTOR_ID, 'Available');
-      await statusNotification('Available', '2026-12-10T14:50:00Z');
+      await statusNotification('Available', 1);
 
       expect(await evseStatus()).toBe(EvseStatus.AVAILABLE);
     });
