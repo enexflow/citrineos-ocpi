@@ -423,6 +423,48 @@ export type FindSentCdrByTransactionQueryResult = {
   }>
 };
 
+export type GetConnectorRecentStatusesQueryVariables = Exact<{
+  stationId: Scalars['String']['input'];
+  evseId: Scalars['Int']['input'];
+  connectorId: Scalars['Int']['input'];
+  limit: Scalars['Int']['input'];
+}>;
+
+
+export type GetConnectorRecentStatusesQueryResult = {
+  StatusNotifications: Array<{
+    connectorStatus?: string | null,
+    createdAt: any,
+    timestamp?: any | null,
+  }>,
+};
+
+export type GetEvseLastEndedTransactionQueryVariables = Exact<{
+  stationId: Scalars['String']['input'];
+  evseId: Scalars['Int']['input'];
+}>;
+
+
+export type GetEvseLastEndedTransactionQueryResult = {
+  Transactions: Array<{
+    endTime?: any | null
+  }>
+};
+
+export type GetTransactionEvseQueryVariables = Exact<{
+  id: Scalars['Int']['input'];
+}>;
+
+
+export type GetTransactionEvseQueryResult = {
+  Transactions_by_pk?: {
+    id: number,
+    stationId?: string | null,
+    evseId?: number | null,
+    isActive?: boolean | null
+  } | null
+};
+
 export type FindEndedRoamingTransactionsQueryVariables = Exact<{
   from: Scalars['timestamptz']['input'];
   to: Scalars['timestamptz']['input'];
@@ -488,7 +530,9 @@ export type GetChargingStationByIdQueryResult = {
     locationId: number,
     location?: {
       id: number,
-      ocpiId?: string | null
+      ocpiId?: string | null,
+      ownerTenantPartnerId?: number | null,
+      disableOCPI?: boolean | null
     } | null,
     createdAt: any,
     updatedAt: any,
@@ -500,6 +544,7 @@ export type GetChargingStationByIdQueryResult = {
       evseId?: string | null,
       physicalReference?: string | null,
       removed?: boolean | null,
+      ocpiStatus?: string | null,
       createdAt: any,
       updatedAt: any
     }>,
@@ -800,6 +845,7 @@ export type GetOwnConnectorForTariffBroadcastQueryResult = {
     },
     Evse?: {
       evseTypeId?: number | null,
+      ocpiStatus?: string | null,
       Connectors: Array<{
         id: number,
         stationId: string,
@@ -1204,6 +1250,7 @@ export type GetOurLocationsQueryResult = {
     parkingType?: string | null,
     postalCode?: string | null,
     publishUpstream?: boolean | null,
+    disableOCPI?: boolean | null,
     state?: string | null,
     timeZone?: string | null,
     updatedAt: any,
@@ -1235,6 +1282,9 @@ export type GetOurLocationsQueryResult = {
       locationId: number,
       createdAt: any,
       updatedAt: any,
+      activeTransactions: Array<{
+        evseId?: number | null
+      }>,
       evses: Array<{
         id: number,
         stationId?: string | null,
@@ -1420,6 +1470,9 @@ export type GetLocationByOcpiIdQueryResult = {
       locationId: number,
       createdAt: any,
       updatedAt: any,
+      activeTransactions: Array<{
+        evseId?: number | null
+      }>,
       evses: Array<{
         id: number,
         stationId?: string | null,
@@ -1472,7 +1525,7 @@ export type GetLocationByOcpiIdQueryResult = {
 export type GetEvseByIdQueryVariables = Exact<{
   locationWhere: Locations_Bool_Exp;
   stationId: Scalars['String']['input'];
-  evseId: Scalars['Int']['input'];
+  evseTypeId: Scalars['Int']['input'];
 }>;
 
 
@@ -1498,6 +1551,9 @@ export type GetEvseByIdQueryResult = {
       locationId: number,
       createdAt: any,
       updatedAt: any,
+      activeTransactions: Array<{
+        evseId?: number | null
+      }>,
       evses: Array<{
         id: number,
         stationId?: string | null,
@@ -1508,7 +1564,36 @@ export type GetEvseByIdQueryResult = {
         physicalReference?: string | null,
         removed?: boolean | null,
         createdAt: any,
-        updatedAt: any
+        updatedAt: any,
+        connectors: Array<{
+          id: number,
+          stationId: string,
+          evseId?: number | null,
+          connectorId?: number | null,
+          evseTypeConnectorId?: number | null,
+          format?: string | null,
+          maximumAmperage?: number | null,
+          maximumPowerWatts?: number | null,
+          maximumVoltage?: number | null,
+          powerType?: string | null,
+          termsAndConditionsUrl?: string | null,
+          type?: string | null,
+          status?: string | null,
+          errorCode?: string | null,
+          timestamp?: any | null,
+          info?: string | null,
+          vendorId?: string | null,
+          vendorErrorCode?: string | null,
+          createdAt: any,
+          updatedAt: any,
+          tariffs: Array<{
+            id: number,
+            tariffOcpiId: string,
+            connectorOcpiId: string,
+            tariffId: number,
+            connectorId: number
+          }>
+        }>
       }>
     }>
   }>
@@ -1517,7 +1602,7 @@ export type GetEvseByIdQueryResult = {
 export type GetConnectorByIdQueryVariables = Exact<{
   locationWhere: Locations_Bool_Exp;
   stationId: Scalars['String']['input'];
-  evseId: Scalars['Int']['input'];
+  evseTypeId: Scalars['Int']['input'];
   connectorId: Scalars['Int']['input'];
 }>;
 
@@ -1546,7 +1631,14 @@ export type GetConnectorByIdQueryResult = {
           vendorId?: string | null,
           vendorErrorCode?: string | null,
           createdAt: any,
-          updatedAt: any
+          updatedAt: any,
+          tariffs: Array<{
+            id: number,
+            tariffOcpiId: string,
+            connectorOcpiId: string,
+            tariffId: number,
+            connectorId: number
+          }>
         }>
       }>
     }>

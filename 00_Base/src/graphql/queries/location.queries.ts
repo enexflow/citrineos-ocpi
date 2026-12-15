@@ -34,6 +34,7 @@ export const GET_OUR_LOCATIONS_QUERY = gql`
       parkingType
       postalCode
       publishUpstream
+      disableOCPI
       state
       timeZone
       updatedAt
@@ -65,6 +66,11 @@ export const GET_OUR_LOCATIONS_QUERY = gql`
         locationId
         createdAt
         updatedAt
+        # EVSE status: running transactions per EVSE, read through the station
+        # (indexed stationId); EvseActivityService looks up the rest on demand
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
         evses: Evses {
           id
           stationId
@@ -248,6 +254,11 @@ export const GET_OWN_LOCATION_QUERY = gql`
         locationId
         createdAt
         updatedAt
+        # EVSE status: running transactions per EVSE, read through the station
+        # (indexed stationId); EvseActivityService looks up the rest on demand
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
         evses: Evses {
           id
           stationId
@@ -304,7 +315,7 @@ export const GET_EVSE_BY_ID_QUERY = gql`
   query GetEvseById(
     $locationWhere: Locations_bool_exp!
     $stationId: String!
-    $evseId: Int!
+    $evseTypeId: Int!
   ) {
     Locations(where: $locationWhere) {
       chargingPool: ChargingStations(where: { id: { _eq: $stationId } }) {
@@ -327,8 +338,13 @@ export const GET_EVSE_BY_ID_QUERY = gql`
         locationId
         createdAt
         updatedAt
-        # $evseId is the EVSE number from the published uid {stationId}::{evseTypeId}
-        evses: Evses(where: { evseTypeId: { _eq: $evseId } }) {
+        # EVSE status: running transactions per EVSE, read through the station
+        # (indexed stationId); EvseActivityService looks up the rest on demand
+        activeTransactions: Transactions(where: { isActive: { _eq: true } }) {
+          evseId
+        }
+        # the OCPI evse uid is "stationId::evseTypeId" (UID_FORMAT), not the DB id
+        evses: Evses(where: { evseTypeId: { _eq: $evseTypeId } }) {
           id
           stationId
           ocpiStatus
@@ -339,6 +355,41 @@ export const GET_EVSE_BY_ID_QUERY = gql`
           removed
           createdAt
           updatedAt
+          connectors: Connectors {
+            id
+            stationId
+            evseId
+            connectorId
+            evseTypeConnectorId
+            format
+            maximumAmperage
+            maximumPowerWatts
+            maximumVoltage
+            powerType
+            termsAndConditionsUrl
+            type
+            status
+            errorCode
+            timestamp
+            info
+            vendorId
+            vendorErrorCode
+            createdAt
+            updatedAt
+            tariffs: ConnectorTariffs(
+              where: { tenantPartnerId: { _is_null: true } }
+            ) {
+              id
+              tariffOcpiId
+              connectorOcpiId
+              tariffId
+              connectorId
+              Tariff {
+                id
+                ocpiTariffId
+              }
+            }
+          }
         }
       }
     }
@@ -349,14 +400,15 @@ export const GET_CONNECTOR_BY_ID_QUERY = gql`
   query GetConnectorById(
     $locationWhere: Locations_bool_exp!
     $stationId: String!
-    $evseId: Int!
+    $evseTypeId: Int!
     $connectorId: Int!
   ) {
     Locations(where: $locationWhere) {
       chargingPool: ChargingStations(where: { id: { _eq: $stationId } }) {
-        # $evseId is the EVSE number from the published uid {stationId}::{evseTypeId},
-        # $connectorId the published Connector.id (the Connectors row id, see ConnectorMapper)
-        evses: Evses(where: { evseTypeId: { _eq: $evseId } }) {
+        # the OCPI evse uid is "stationId::evseTypeId" (UID_FORMAT), not the DB id
+        evses: Evses(where: { evseTypeId: { _eq: $evseTypeId } }) {
+          # the OCPI connector id we publish is Connectors.id (ConnectorMapper),
+          # not the OCPP connectorId
           connectors: Connectors(where: { id: { _eq: $connectorId } }) {
             id
             stationId
@@ -378,6 +430,19 @@ export const GET_CONNECTOR_BY_ID_QUERY = gql`
             vendorErrorCode
             createdAt
             updatedAt
+            tariffs: ConnectorTariffs(
+              where: { tenantPartnerId: { _is_null: true } }
+            ) {
+              id
+              tariffOcpiId
+              connectorOcpiId
+              tariffId
+              connectorId
+              Tariff {
+                id
+                ocpiTariffId
+              }
+            }
           }
         }
       }

@@ -90,6 +90,22 @@ export interface BroadcastParams<T extends ZodTypeAny> {
    * wants the initial (ACTIVE) and final (COMPLETED) session updates retried.
    */
   gireveRetry?: boolean;
+  /**
+   * Called for each partner whose request failed (network, HTTP error, invalid body). Its
+   * response is missing from the returned array, which does not say who was attempted.
+   */
+  onRequestFailed?: (
+    partner: TenantPartnersListQueryResult['TenantPartners'][number],
+  ) => void;
+  /**
+   * Called for each partner that answered, with its response (whose OCPI
+   * status_code may still be an error), so a caller can track partners one by
+   * one.
+   */
+  onRequestSucceeded?: (
+    partner: TenantPartnersListQueryResult['TenantPartners'][number],
+    response: unknown,
+  ) => void;
 }
 
 export interface TriggerRequestOptions extends IRequestOptions {
@@ -420,6 +436,8 @@ export abstract class BaseClientApi {
       ocpiToCountryCode,
       ocpiToPartyId,
       gireveRetry = true,
+      onRequestFailed,
+      onRequestSucceeded,
     } = params;
     this.logger.info(
       `Broadcasting to clients for ${moduleId}_${interfaceRole}`,
@@ -488,6 +506,7 @@ export abstract class BaseClientApi {
           ocpiToPartyId ?? undefined,
         );
         responses.push(response);
+        onRequestSucceeded?.(partner, response);
 
         // An HTTP 2xx can carry an OCPI error status_code: the partner is up but rejected the
         // body. It is not retried (the same body would be rejected again), only logged.
@@ -539,6 +558,7 @@ export abstract class BaseClientApi {
           `request failed for ${partner.countryCode}/${partner.partyId}`,
           e,
         );
+        onRequestFailed?.(partner);
 
         // Best-effort: store failed Gireve pushes in an outbox so a worker can retry them later.
         try {

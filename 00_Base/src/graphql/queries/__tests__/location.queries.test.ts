@@ -36,13 +36,13 @@ function whereFilters(query: string, fieldName: string): string[] {
 describe('location by-id queries', () => {
   it('GetEvseById looks the EVSE up by evseTypeId', () => {
     expect(whereFilters(GET_EVSE_BY_ID_QUERY, 'Evses')).toEqual([
-      '{evseTypeId: {_eq: $evseId}}',
+      '{evseTypeId: {_eq: $evseTypeId}}',
     ]);
   });
 
   it('GetConnectorById looks the EVSE up by evseTypeId and the connector by its row id', () => {
     expect(whereFilters(GET_CONNECTOR_BY_ID_QUERY, 'Evses')).toEqual([
-      '{evseTypeId: {_eq: $evseId}}',
+      '{evseTypeId: {_eq: $evseTypeId}}',
     ]);
     expect(whereFilters(GET_CONNECTOR_BY_ID_QUERY, 'Connectors')).toEqual([
       '{id: {_eq: $connectorId}}',

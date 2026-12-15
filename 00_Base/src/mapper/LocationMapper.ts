@@ -80,7 +80,11 @@ export class LocationMapper {
     };
   }
 
-  static fromGraphql(location: LocationDto): LocationDTO {
+  /** @param blockedConnectorIds from EvseActivityService, for the EVSE status */
+  static fromGraphql(
+    location: LocationDto,
+    blockedConnectorIds?: ReadonlySet<number>,
+  ): LocationDTO {
     return {
       id: OWN_LOCATION_OCPI_ID(location),
       country_code: location.tenant!.countryCode!,
@@ -101,7 +105,9 @@ export class LocationMapper {
       time_zone: location.timeZone,
       evses: location.chargingPool
         ?.map((station) =>
-          station.evses?.map((evse) => EvseMapper.fromGraphql(station, evse)),
+          station.evses?.map((evse) =>
+            EvseMapper.fromGraphql(station, evse, blockedConnectorIds),
+          ),
         )
         ?.flat()
         ?.filter((evse) => evse !== undefined),
@@ -317,6 +323,29 @@ export class LocationMapper {
   }
 }
 
+/** The station fields the EVSE status reads (selected as in GET_CHARGING_STATION_BY_ID_QUERY). */
+export type StationActivity = {
+  activeTransactions?: Array<{
+    connectorId?: number | null;
+    evseId?: number | null;
+  }> | null;
+};
+
+/**
+ * What the connectors alone do not tell about an EVSE: OCPP 2.0.1 reports
+ * Occupied both for a charge and for a car merely plugged in.
+ */
+export interface EvseActivity {
+  /** a transaction is active on the EVSE (Transactions.evseId) */
+  hasActiveTransaction?: boolean;
+  /**
+   * connectors (DB ids) Occupied without a break since the EVSE's last
+   * transaction ended: a car still plugged in after its charge
+   * (EvseActivityService)
+   */
+  blockedConnectorIds?: ReadonlySet<number>;
+}
+
 export class EvseMapper {
   // The Evse Status is determined by the status of its connectors.
   // If the OCPI status is PLANNED or REMOVED, we return that status directly. Otherwise, we map the status based on the connectors.
@@ -325,6 +354,8 @@ export class EvseMapper {
     ocpiStatus: string | null | undefined,
     connectors: ConnectorDTO[] | undefined,
     rawConnectors: ConnectorDto[],
+    activeTransactionConnectorIds?: ReadonlySet<number>,
+    activity?: EvseActivity,
   ): EvseStatus {
     if (
       ocpiStatus === EvseStatus.PLANNED ||
@@ -337,13 +368,20 @@ export class EvseMapper {
           rawConnectors.filter((c) =>
             connectors.some((con) => con!.id === c.id!.toString()),
           ),
+          activeTransactionConnectorIds,
+          activity,
         )
       : EvseStatus.UNKNOWN;
   }
 
+  /**
+   * @param blockedConnectorIds from EvseActivityService; the station's
+   * activeTransactions, when the query selects them, are read here
+   */
   static fromGraphql(
     station: ChargingStationDto,
     evse: EvseDto,
+    blockedConnectorIds?: ReadonlySet<number>,
   ): EvseDTO | undefined {
     let connectors = evse.connectors
       ?.map(ConnectorMapper.fromGraphql)
@@ -366,6 +404,12 @@ export class EvseMapper {
         evse.ocpiStatus,
         connectors,
         evse.connectors!,
+        EvseMapper.activeTransactionConnectorIds(station as StationActivity),
+        EvseMapper.evseActivity(
+          station as StationActivity,
+          evse.id!,
+          blockedConnectorIds,
+        ),
       ),
       capabilities: station.capabilities
         ?.map((c) => EvseMapper.mapEvseCapabilities(c))
@@ -497,24 +541,67 @@ export class EvseMapper {
     );
   }
 
+  /**
+   * DB ids of the EVSEs with an active transaction. Per EVSE, not per connector:
+   * TransactionEvent.evse.connectorId is optional in OCPP 2.0.1, so
+   * Transactions.connectorId can stay null for a running charge.
+   */
+  static activeTransactionEvseIds(station: {
+    activeTransactions?: Array<{ evseId?: number | null }> | null;
+  }): ReadonlySet<number> {
+    return new Set(
+      station.activeTransactions
+        ?.map((transaction) => transaction.evseId)
+        .filter((evseId): evseId is number => evseId != null) ?? [],
+    );
+  }
+
+  static evseActivity(
+    station: StationActivity,
+    evseDbId: number,
+    blockedConnectorIds?: ReadonlySet<number>,
+  ): EvseActivity {
+    return {
+      hasActiveTransaction:
+        EvseMapper.activeTransactionEvseIds(station).has(evseDbId),
+      blockedConnectorIds,
+    };
+  }
+
   static mapEvseStatusFromConnectors(
     connectors: ConnectorDto[],
     activeTransactionConnectorIds?: ReadonlySet<number>,
+    activity: EvseActivity = {},
   ): EvseStatus {
     if (!connectors || connectors.length === 0) {
       return EvseStatus.UNKNOWN;
     }
 
+    // An active transaction only counts while a car is plugged in (Occupied):
+    // a transaction the station never closed must not pin an idle EVSE to
+    // CHARGING
+    const hasActiveTransaction = (connector: ConnectorDto) =>
+      activity.hasActiveTransaction === true ||
+      (connector.id != null &&
+        activeTransactionConnectorIds?.has(connector.id) === true);
+
     const isOccupiedWithActiveTransaction = (connector: ConnectorDto) =>
       connector.status === ConnectorStatusEnum.Occupied &&
-      connector.id != null &&
-      activeTransactionConnectorIds?.has(connector.id) === true;
+      hasActiveTransaction(connector);
 
+    // still plugged in after the charge (OCPI: a car blocks the EVSE)
+    const isBlockedAfterCharge = (connector: ConnectorDto) =>
+      connector.status === ConnectorStatusEnum.Occupied &&
+      !hasActiveTransaction(connector) &&
+      connector.id != null &&
+      activity.blockedConnectorIds?.has(connector.id) === true;
+
+    // plugged in, transaction not started (yet): 2.0.1 sends Occupied about
+    // 0.5 s before TransactionEvent Started
     const isOccupiedWithoutActiveTransaction = (connector: ConnectorDto) =>
       connector.status === ConnectorStatusEnum.Occupied &&
-      (activeTransactionConnectorIds === undefined ||
-        connector.id == null ||
-        !activeTransactionConnectorIds.has(connector.id));
+      !hasActiveTransaction(connector) &&
+      !isBlockedAfterCharge(connector);
 
     const anyInUse = connectors.some(
       (c) =>
@@ -527,6 +614,9 @@ export class EvseMapper {
     );
     if (anyInUse) {
       return EvseStatus.CHARGING;
+    }
+    if (connectors.some(isBlockedAfterCharge)) {
+      return EvseStatus.BLOCKED;
     }
     const anyReserved = connectors.some(
       (c) => c.status === ConnectorStatusEnum.Reserved,
@@ -643,7 +733,15 @@ export class ConnectorMapper {
 
   static fromGraphql(connector: ConnectorDto): ConnectorDTO | undefined {
     const logger = Container.get(Logger);
-    const partialConnector: Partial<ConnectorDTO> = {
+    const partialConnector = ConnectorMapper.toPartial(connector);
+    if (ConnectorMapper.validatePartialConnector(partialConnector)) {
+      return partialConnector as ConnectorDTO;
+    }
+    logger.warn(`Invalid connector: ${JSON.stringify(partialConnector)}`);
+  }
+
+  static toPartial(connector: ConnectorDto): Partial<ConnectorDTO> {
+    return {
       id: connector.id?.toString(),
       standard: ConnectorMapper.mapConnectorType(connector.type),
       format: ConnectorMapper.mapConnectorFormat(connector.format),
@@ -658,10 +756,6 @@ export class ConnectorMapper {
       terms_and_conditions: connector.termsAndConditionsUrl,
       last_updated: connector.updatedAt!,
     };
-    if (ConnectorMapper.validatePartialConnector(partialConnector)) {
-      return partialConnector as ConnectorDTO;
-    }
-    logger.warn(`Invalid connector: ${JSON.stringify(partialConnector)}`);
   }
 
   static fromGraphqlReceiver(connector: any): ConnectorDTO | undefined {
@@ -951,16 +1045,26 @@ export class ConnectorMapper {
     }
   }
 
+  static readonly REQUIRED_CONNECTOR_FIELDS = [
+    'id',
+    'standard',
+    'format',
+    'power_type',
+    'max_voltage',
+    'max_amperage',
+    'last_updated',
+  ] as const satisfies ReadonlyArray<keyof ConnectorDTO>;
+
+  static missingRequiredFields(
+    partialConnector: Partial<ConnectorDTO>,
+  ): Array<(typeof ConnectorMapper.REQUIRED_CONNECTOR_FIELDS)[number]> {
+    return ConnectorMapper.REQUIRED_CONNECTOR_FIELDS.filter(
+      (field) => !partialConnector[field],
+    );
+  }
+
   static validatePartialConnector(partialConnector: Partial<ConnectorDTO>) {
-    if (
-      !partialConnector.id ||
-      !partialConnector.standard ||
-      !partialConnector.format ||
-      !partialConnector.power_type ||
-      !partialConnector.max_voltage ||
-      !partialConnector.max_amperage ||
-      !partialConnector.last_updated
-    ) {
+    if (ConnectorMapper.missingRequiredFields(partialConnector).length > 0) {
       const logger = Container.get(Logger);
       logger.warn('Connector is missing required fields, skipping', {
         connector: partialConnector,
