@@ -493,6 +493,67 @@ describe('SessionMapper.getChargingPeriods', () => {
     expect(energyOf(periods[0].dimensions)).toBeCloseTo(2.5, 5);
   });
 
+  describe('neutral phase', () => {
+    const phasedReading = (
+      timestamp: string,
+      whByPhase: Record<string, number>,
+    ) =>
+      ({
+        timestamp,
+        sampledValue: Object.entries(whByPhase).map(([phase, value]) => ({
+          value,
+          measurand: 'Energy.Active.Import.Register',
+          ...(phase === 'total' ? {} : { phase }),
+          unitOfMeasure: { unit: 'Wh', multiplier: 0 },
+        })),
+      }) as unknown as MeterValueDto;
+
+    it('uses phase N as the total when the station tags every sample with it', () => {
+      const periods = mapper.getChargingPeriods(
+        [
+          phasedReading('2026-12-16T16:07:45.000Z', { N: 2190 }),
+          phasedReading('2026-12-16T16:10:46.000Z', { N: 6200 }),
+          phasedReading('2026-12-16T16:16:48.000Z', { N: 14440 }),
+        ],
+        'FRZETT041056',
+        { timestamp: new Date('2026-12-16T16:04:45.000Z'), energyKwh: 0 },
+        { timestamp: new Date('2026-12-16T16:17:05.000Z'), totalKwh: 14.8 },
+      );
+
+      expect(periods.map((p) => energyOf(p.dimensions))).toEqual([
+        2.19, 4.01, 8.24, 0.36,
+      ]);
+    });
+
+    it.each([
+      [
+        'the unphased total',
+        { N: 9000, total: 1000 },
+        { N: 99000, total: 7000 },
+      ],
+      [
+        'the L1/L2/L3 sum',
+        { N: 9000, L1: 1000, L2: 1000, L3: 1000 },
+        { N: 99000, L1: 3000, L2: 3000, L3: 3000 },
+      ],
+      [
+        'the L1-N/L2-N/L3-N sum',
+        { N: 9000, 'L1-N': 1000, 'L2-N': 1000, 'L3-N': 1000 },
+        { N: 99000, 'L1-N': 3000, 'L2-N': 3000, 'L3-N': 3000 },
+      ],
+    ])('prefers %s over phase N', (_label, from, to) => {
+      const periods = mapper.getChargingPeriods(
+        [
+          phasedReading('2026-12-16T16:00:00.000Z', from),
+          phasedReading('2026-12-16T16:15:00.000Z', to),
+        ],
+        'FRZETT041056',
+      );
+
+      expect(energyOf(periods[0].dimensions)).toBeCloseTo(6, 5);
+    });
+  });
+
   it('does not reorder the caller array', () => {
     const input = [
       energyReading('2026-10-29T10:00:14.688Z', 49164.34),
