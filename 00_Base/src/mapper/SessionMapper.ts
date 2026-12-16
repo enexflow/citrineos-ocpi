@@ -54,6 +54,8 @@ const PHASE_GROUPS: string[][] = [
   ['L1', 'L2', 'L3'],
   ['L1-N', 'L2-N', 'L3-N'],
 ];
+// Last resort: some DC stations tag every sample, totals included, with phase N
+const NEUTRAL_PHASE = 'N';
 
 @Service()
 export class SessionMapper extends BaseTransactionMapper {
@@ -676,7 +678,7 @@ export class SessionMapper extends BaseTransactionMapper {
   /**
    * Energy register in kWh, picked like core MeterValueUtils: a missing measurand is
    * Energy.Active.Import.Register (OCPP default), and without a usable non-phased register
-   * the L1/L2/L3 (else L1-N/L2-N/L3-N) registers are summed.
+   * the L1/L2/L3 (else L1-N/L2-N/L3-N) registers are summed, else the N register is used.
    */
   private getEnergyKwh(meterValue?: MeterValueDto): number | undefined {
     const registers = (meterValue?.sampledValue ?? []).filter(
@@ -699,7 +701,10 @@ export class SessionMapper extends BaseTransactionMapper {
         return phaseKwh.reduce((sum, kwh) => sum + kwh, 0);
       }
     }
-    return undefined;
+    const neutral = registers.find(
+      (sampledValue) => sampledValue.phase === NEUTRAL_PHASE,
+    );
+    return neutral ? this.toKwh(neutral) : undefined;
   }
 
   /**
