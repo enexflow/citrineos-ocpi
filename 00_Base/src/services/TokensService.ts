@@ -155,6 +155,20 @@ const isRealTimeTokenAuthPartner = (
   ) ??
     false);
 
+const isKnownTokenOwner = (
+  tenantPartner: RealTimeAuthTenantPartner,
+  token: Pick<TokenDTO, 'country_code' | 'party_id'> | undefined,
+): boolean =>
+  token !== undefined &&
+  ((tenantPartner.countryCode === token.country_code &&
+    tenantPartner.partyId === token.party_id) ||
+    tenantPartner.roamingPartners.some(
+      (roamingPartner) =>
+        roamingPartner.countryCode === token.country_code &&
+        roamingPartner.partyId === token.party_id &&
+        (roamingPartner.roles as Role[]).includes(Role.EMSP),
+    ));
+
 const allowedRank = (answer: RealTimeAuthorizationAnswer): number => {
   const rank = ALLOWED_PRIORITY.indexOf(
     answer.postTokenResult.data?.allowed ?? '',
@@ -699,7 +713,28 @@ export class TokensService {
         `Failed to authorize token ${realTimeAuthRequest.idToken}`,
       );
     }
-    return postTokenResult;
+    return this.rejectUnknownTokenOwner(tenantPartner, postTokenResult);
+  }
+
+  // A hub also allows tokens of eMSPs we have no agreement with: nobody could be billed for them.
+  private rejectUnknownTokenOwner(
+    tenantPartner: RealTimeAuthTenantPartner,
+    postTokenResult: AuthorizationInfoResponse,
+  ): AuthorizationInfoResponse {
+    const { data } = postTokenResult;
+    if (
+      data?.allowed !== AuthorizationInfoAllowed.Allowed ||
+      isKnownTokenOwner(tenantPartner, data.token)
+    ) {
+      return postTokenResult;
+    }
+    this.logger.warn(
+      `Rejecting token ${data.token?.uid} allowed by ${tenantPartner.countryCode}_${tenantPartner.partyId}: its owner ${data.token?.country_code}_${data.token?.party_id} (${data.token?.issuer}) is neither this tenant partner nor one of its eMSP roaming partners`,
+    );
+    return {
+      ...postTokenResult,
+      data: { ...data, allowed: AuthorizationInfoAllowed.NotAllowed },
+    };
   }
 
   private async persistRealTimeAuthorization(
@@ -707,7 +742,7 @@ export class TokensService {
     postTokenResult: AuthorizationInfoResponse,
   ): Promise<void> {
     if (
-      postTokenResult.data!.token &&
+      isKnownTokenOwner(tenantPartner, postTokenResult.data!.token) &&
       tenantPartner.tenant.id &&
       tenantPartner.id
     ) {

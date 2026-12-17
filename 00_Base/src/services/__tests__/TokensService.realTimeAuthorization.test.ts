@@ -4,7 +4,17 @@
 
 // The real helpers and mapper barrel pull in the whole server module graph.
 jest.mock('../../util/helpers', () => ({
-  getRoamingPartner: () => undefined,
+  getRoamingPartner: (
+    tenantPartner: {
+      roamingPartners: { countryCode: string; partyId: string }[];
+    },
+    countryCode: string,
+    partyId: string,
+  ) =>
+    tenantPartner.roamingPartners.find(
+      (partner) =>
+        partner.countryCode === countryCode && partner.partyId === partyId,
+    ),
 }));
 jest.mock('../../mapper/index', () =>
   jest.requireActual('../../mapper/TokensMapper'),
@@ -38,6 +48,12 @@ function aPartner(
   partyId: string,
   roles: Role[],
   endpoints = [tokensSenderEndpoint],
+  roamingPartners: {
+    id: number;
+    countryCode: string;
+    partyId: string;
+    roles: Role[];
+  }[] = [],
 ) {
   return {
     id,
@@ -52,11 +68,14 @@ function aPartner(
       partyId: 'ZTA',
       serverProfileOCPI: null,
     },
-    roamingPartners: [],
+    roamingPartners,
   };
 }
 
-function anAnswer(allowed: AuthorizationInfoAllowed) {
+function anAnswer(
+  allowed: AuthorizationInfoAllowed,
+  owner = { country_code: 'FR', party_id: 'XYZ' },
+) {
   return {
     status_code: OcpiResponseStatusCode.GenericSuccessCode,
     timestamp: new Date('2026-10-06T10:00:00Z'),
@@ -65,15 +84,33 @@ function anAnswer(allowed: AuthorizationInfoAllowed) {
       authorization_reference: `ref-${allowed}`,
       token: {
         uid: 'BADGE1',
-        country_code: 'FR',
-        party_id: 'XYZ',
+        ...owner,
         type: 'RFID',
       },
     },
   };
 }
 
-const hub = aPartner(1, '007', [Role.HUB]);
+const roamingPartner = {
+  id: 150,
+  countryCode: 'FR',
+  partyId: 'XYZ',
+  roles: [Role.EMSP],
+};
+const cpoRoamingPartner = {
+  id: 2,
+  countryCode: 'FR',
+  partyId: 'ELC',
+  roles: [Role.CPO],
+};
+const emspToken = { country_code: 'FR', party_id: 'ALP' };
+const unknownOwner = { country_code: 'DE', party_id: 'XYZ' };
+const cpoOnlyOwner = { country_code: 'FR', party_id: 'ELC' };
+
+const hub = aPartner(1, '007', [Role.HUB], undefined, [
+  roamingPartner,
+  cpoRoamingPartner,
+]);
 const emsp = aPartner(2, 'ALP', [Role.EMSP]);
 const cpoOnly = aPartner(3, 'CPO', [Role.CPO]);
 const withoutTokensSender = aPartner(4, 'NOT', [Role.EMSP], []);
@@ -91,6 +128,7 @@ describe('TokensService.realTimeAuthorization', () => {
   let mockTokensClientApi: jest.Mocked<TokensClientApi>;
   let persistRoamingAuthorization: jest.SpyInstance;
   let answersByPartyId: Record<string, () => Promise<unknown>>;
+  let mockLogger: Record<'info' | 'warn' | 'debug' | 'error', jest.Mock>;
   let cachedOwners: { tenantPartnerId: number }[];
 
   beforeEach(() => {
@@ -117,7 +155,7 @@ describe('TokensService.realTimeAuthorization', () => {
           answersByPartyId[toPartyId](),
         ),
     } as any;
-    const mockLogger = {
+    mockLogger = {
       info: jest.fn(),
       warn: jest.fn(),
       debug: jest.fn(),
@@ -152,7 +190,7 @@ describe('TokensService.realTimeAuthorization', () => {
       expect.objectContaining({ uid: 'BADGE1' }),
       1,
       1,
-      undefined,
+      roamingPartner.id,
       expect.objectContaining({ ocpiAuthReference: 'ref-ALLOWED' }),
     );
   });
@@ -161,7 +199,7 @@ describe('TokensService.realTimeAuthorization', () => {
     answersByPartyId['007'] = async () =>
       anAnswer(AuthorizationInfoAllowed.Allowed);
     answersByPartyId['ALP'] = async () =>
-      anAnswer(AuthorizationInfoAllowed.Allowed);
+      anAnswer(AuthorizationInfoAllowed.Allowed, emspToken);
 
     const response = await service.realTimeAuthorization(request as any);
 
@@ -178,7 +216,7 @@ describe('TokensService.realTimeAuthorization', () => {
     answersByPartyId['007'] = async () =>
       anAnswer(AuthorizationInfoAllowed.NotAllowed);
     answersByPartyId['ALP'] = async () =>
-      anAnswer(AuthorizationInfoAllowed.Allowed);
+      anAnswer(AuthorizationInfoAllowed.Allowed, emspToken);
 
     const response = await service.realTimeAuthorization(request as any);
 
@@ -191,7 +229,7 @@ describe('TokensService.realTimeAuthorization', () => {
     answersByPartyId['007'] = async () =>
       anAnswer(AuthorizationInfoAllowed.NotAllowed);
     answersByPartyId['ALP'] = async () =>
-      anAnswer(AuthorizationInfoAllowed.Allowed);
+      anAnswer(AuthorizationInfoAllowed.Allowed, emspToken);
 
     await service.realTimeAuthorization(request as any);
 
@@ -202,7 +240,7 @@ describe('TokensService.realTimeAuthorization', () => {
     answersByPartyId['007'] = async () =>
       anAnswer(AuthorizationInfoAllowed.NotAllowed);
     answersByPartyId['ALP'] = async () =>
-      anAnswer(AuthorizationInfoAllowed.Allowed);
+      anAnswer(AuthorizationInfoAllowed.Allowed, emspToken);
 
     const response = await service.realTimeAuthorization(request as any);
 
@@ -214,11 +252,54 @@ describe('TokensService.realTimeAuthorization', () => {
     answersByPartyId['007'] = async () =>
       anAnswer(AuthorizationInfoAllowed.NotAllowed);
     answersByPartyId['ALP'] = async () =>
-      anAnswer(AuthorizationInfoAllowed.Blocked);
+      anAnswer(AuthorizationInfoAllowed.Blocked, emspToken);
 
     const response = await service.realTimeAuthorization(request as any);
 
     expect(response.data.allowed).toBe(AuthorizationInfoAllowed.Blocked);
+  });
+
+  it.each([
+    ['unknown eMSP, one given partner', unknownOwner, { tenantPartnerId: 1 }],
+    ['unknown eMSP, all partners', unknownOwner, {}],
+    ['CPO-only roaming partner', cpoOnlyOwner, {}],
+  ])(
+    'rejects and does not cache a token without an eMSP agreement (%s)',
+    async (_case, owner, extra) => {
+      answersByPartyId['007'] = async () =>
+        anAnswer(AuthorizationInfoAllowed.Allowed, owner);
+      answersByPartyId['ALP'] = async () =>
+        anAnswer(AuthorizationInfoAllowed.NotAllowed, emspToken);
+
+      const response = await service.realTimeAuthorization({
+        ...request,
+        ...extra,
+      } as any);
+
+      expect(response.data.allowed).toBe(AuthorizationInfoAllowed.NotAllowed);
+      expect(
+        persistRoamingAuthorization.mock.calls.filter(
+          ([token]) => token.party_id === owner.party_id,
+        ),
+      ).toEqual([]);
+      expect(mockLogger.warn).toHaveBeenCalledWith(
+        expect.stringContaining(
+          `its owner ${owner.country_code}_${owner.party_id}`,
+        ),
+      );
+    },
+  );
+
+  it('lets a known eMSP win over a hub answer for an unknown one', async () => {
+    answersByPartyId['007'] = async () =>
+      anAnswer(AuthorizationInfoAllowed.Allowed, unknownOwner);
+    answersByPartyId['ALP'] = async () =>
+      anAnswer(AuthorizationInfoAllowed.Allowed, emspToken);
+
+    const response = await service.realTimeAuthorization(request as any);
+
+    expect(response.data.allowed).toBe(AuthorizationInfoAllowed.Allowed);
+    expect(persistRoamingAuthorization.mock.calls[0][2]).toBe(emsp.id);
   });
 
   it('ignores a failing partner', async () => {
