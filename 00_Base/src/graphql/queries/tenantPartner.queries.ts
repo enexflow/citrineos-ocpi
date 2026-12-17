@@ -80,6 +80,7 @@ export const GET_TENANT_PARTNER_BY_ID = gql`
         id
         countryCode
         partyId
+        roles
       }
     }
   }
@@ -107,6 +108,7 @@ export const GET_REAL_TIME_TOKEN_AUTH_TENANT_PARTNERS = gql`
         id
         countryCode
         partyId
+        roles
       }
     }
   }
