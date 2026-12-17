@@ -3018,7 +3018,8 @@ export type GetTenantPartnerByIdQueryResult = {
     roamingPartners: Array<{
       id: number,
       countryCode: string,
-      partyId: string
+      partyId: string,
+      roles: any
     }>
   } | null
 };
@@ -3057,7 +3058,8 @@ export type GetRealTimeTokenAuthTenantPartnersQueryResult = {
     roamingPartners: Array<{
       id: number,
       countryCode: string,
-      partyId: string
+      partyId: string,
+      roles: any
     }>
   }>
 };
