@@ -586,6 +586,62 @@ describe('SessionMapper partial session location_id', () => {
   });
 });
 
+// Gireve only receives full PUTs (never the incremental PATCH): the running cost must be in them
+describe('SessionMapper full session total_cost', () => {
+  const mapper = new SessionMapper(
+    new Logger({ type: 'hidden' }),
+    {} as LocationsService,
+    {} as OcpiGraphqlClient,
+  );
+  const tariff = {
+    currency: 'EUR',
+    ocpiTariffId: 'FRZETT003927',
+    TariffElements: [{ priceComponents: [{ type: 'ENERGY', price: 0.5 }] }],
+  };
+  const transaction = (overrides: Record<string, unknown> = {}) =>
+    ({
+      id: 9876,
+      transactionId: 'TX-1',
+      tenant: { countryCode: 'FR', partyId: 'ZET' },
+      stationId: 'CS-1',
+      evseId: 1,
+      connectorId: 1,
+      location: {
+        chargingPool: [{ id: 'CS-1', evses: [{ id: 1, evseTypeId: 1 }] }],
+      },
+      isActive: true,
+      startTime: '2026-10-29T10:00:00+00:00',
+      updatedAt: '2026-10-29T10:30:00+00:00',
+      // 10.00996 kWh x 0.50 = 5.00498 -> 5.00, but the kwh sent is 10.01 -> 5.01
+      totalKwh: 10.00996,
+      meterValues: [],
+      ...overrides,
+    }) as unknown as TransactionDto;
+  const map = (tx: TransactionDto) =>
+    (mapper as any).mapTransactionWithContextToSession(
+      tx,
+      { id: 'FR*ZET*P000042', country_code: 'FR', party_id: 'ZET' },
+      { uid: 'DEADBEEF' },
+      tariff,
+    );
+
+  it('sends the running total_cost while the session is ACTIVE', () => {
+    const session = map(transaction());
+
+    expect(session.end_date_time).toBeNull();
+    expect(session.kwh).toBe(10.01);
+    expect(session.total_cost).toEqual({ excl_vat: 5.01 });
+  });
+
+  it('sends the final total_cost once the session has ended', () => {
+    const session = map(
+      transaction({ isActive: false, endTime: '2026-10-29T10:30:00+00:00' }),
+    );
+
+    expect(session.total_cost).toEqual({ excl_vat: 5.01 });
+  });
+});
+
 describe('SessionMapper.mapIncrementalSessionPatch', () => {
   const mapper = new SessionMapper(
     new Logger({ type: 'hidden' }),
