@@ -291,13 +291,11 @@ export class SessionMapper extends BaseTransactionMapper {
 
     if (tariff) {
       session.currency = tariff.currency;
-      if (
-        transaction.totalKwh !== undefined &&
-        transaction.endTime !== undefined
-      ) {
-        session.total_cost = transaction.endTime
-          ? this.calculateTotalCost(transaction.totalKwh || 0, tariff)
-          : null;
+      if (transaction.totalKwh !== undefined) {
+        session.total_cost = this.calculateTotalCost(
+          roundOcpiNumber(transaction.totalKwh || 0),
+          tariff,
+        );
       }
     }
 
@@ -434,9 +432,8 @@ export class SessionMapper extends BaseTransactionMapper {
       // TODO: Fill in optional values
       authorization_reference:
         transaction.authorization?.ocpiAuthReference ?? null,
-      total_cost: transaction.endTime
-        ? this.calculateTotalCost(kwh, tariff)
-        : null,
+      // Running cost while ACTIVE too: Gireve only gets full PUTs, never the incremental PATCH
+      total_cost: this.calculateTotalCost(kwh, tariff),
       meter_id: null,
     };
   }
