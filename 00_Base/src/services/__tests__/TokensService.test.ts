@@ -369,6 +369,7 @@ describe('TokensService', () => {
 
     it('should only list our own ISO14443 tokens that are not OCPI-disabled', async () => {
       mockGraphqlClient.request.mockResolvedValue({
+        Authorizations_aggregate: { aggregate: { count: 25 } },
         Authorizations: [mockOwnAuthorization],
       });
 
@@ -382,7 +383,8 @@ describe('TokensService', () => {
       );
 
       expect(result.data).toHaveLength(1);
-      expect(result.count).toBe(1);
+      // The total across all pages, not the size of this page
+      expect(result.count).toBe(25);
       expect(result.data[0].uid).toBe('TOKEN001');
       expect(result.data[0].country_code).toBe('FR');
       expect(result.data[0].party_id).toBe('ZTA');
@@ -424,6 +426,7 @@ describe('TokensService', () => {
 
     it('should return empty list when no tokens found', async () => {
       mockGraphqlClient.request.mockResolvedValue({
+        Authorizations_aggregate: { aggregate: { count: 0 } },
         Authorizations: [],
       });
 

@@ -10,6 +10,11 @@ export const GET_TRANSACTIONS_QUERY = gql`
     $limit: Int
     $where: Transactions_bool_exp!
   ) {
+    Transactions_aggregate(where: $where) {
+      aggregate {
+        count
+      }
+    }
     Transactions(
       offset: $offset
       limit: $limit

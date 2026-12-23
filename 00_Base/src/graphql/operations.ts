@@ -2167,6 +2167,11 @@ export type GetSessionsPaginatedQueryVariables = Exact<{
 
 
 export type GetSessionsPaginatedQueryResult = {
+  Sessions_aggregate: {
+    aggregate?: {
+      count: number
+    } | null
+  },
   Sessions: Array<{
     id: number,
     ocpiSessionId: string,
@@ -2382,6 +2387,11 @@ export type GetTariffsQueryVariables = Exact<{
 
 
 export type GetTariffsQueryResult = {
+  Tariffs_aggregate: {
+    aggregate?: {
+      count: number
+    } | null
+  },
   Tariffs: Array<{
     authorizationAmount?: any | null,
     createdAt: any,
@@ -3365,6 +3375,11 @@ export type GetAuthorizationsPaginatedQueryVariables = Exact<{
 
 
 export type GetAuthorizationsPaginatedQueryResult = {
+  Authorizations_aggregate: {
+    aggregate?: {
+      count: number
+    } | null
+  },
   Authorizations: Array<{
     id: number,
     createdAt: any,
@@ -3417,6 +3432,11 @@ export type GetTransactionsQueryVariables = Exact<{
 
 
 export type GetTransactionsQueryResult = {
+  Transactions_aggregate: {
+    aggregate?: {
+      count: number
+    } | null
+  },
   Transactions: Array<{
     id: number,
     stationId?: string | null,

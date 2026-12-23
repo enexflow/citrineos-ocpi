@@ -122,6 +122,11 @@ export const GET_SESSIONS_PAGINATED = gql`
     $offset: Int
     $where: Sessions_bool_exp!
   ) {
+    Sessions_aggregate(where: $where) {
+      aggregate {
+        count
+      }
+    }
     Sessions(
       limit: $limit
       offset: $offset

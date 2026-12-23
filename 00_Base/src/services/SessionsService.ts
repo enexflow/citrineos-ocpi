@@ -106,7 +106,7 @@ export class SessionsService {
 
     return {
       data: mappedSessions,
-      count: mappedSessions.length,
+      count: result.Transactions_aggregate?.aggregate?.count ?? 0,
     };
   }
 
@@ -181,7 +181,10 @@ export class SessionsService {
     const mapped = result.Sessions.map((row) =>
       ReceivedSessionMapper.mapToOcpi(row),
     );
-    return { data: mapped, count: mapped.length };
+    return {
+      data: mapped,
+      count: result.Sessions_aggregate?.aggregate?.count ?? 0,
+    };
   }
 
   /**
