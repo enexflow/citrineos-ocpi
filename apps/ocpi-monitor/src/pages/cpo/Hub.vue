@@ -12,8 +12,9 @@ SPDX-License-Identifier: Apache-2.0
           Hub
         </h1>
         <p class="text-body-medium mb-0" style="color: #587474">
-          Roaming partners relayed through a hub. Open one to see its own
-          tokens, transactions and CDRs.
+          Roaming partners relayed through a hub, grouped by network:
+          operators registered under the same name roll up into one row.
+          Open one to see its own tokens, transactions and CDRs.
         </p>
       </div>
 
@@ -71,6 +72,22 @@ SPDX-License-Identifier: Apache-2.0
           </v-card>
         </v-menu>
 
+        <div>
+          <div class="text-body-small mb-1" style="color: #587474">
+            One detail sheet per
+          </div>
+          <v-btn-toggle
+            v-model="sheetsBy"
+            color="#3687c9"
+            density="compact"
+            mandatory
+            variant="outlined"
+          >
+            <v-btn value="network">Network</v-btn>
+            <v-btn value="operator">Operator (CC/PID)</v-btn>
+          </v-btn-toggle>
+        </div>
+
         <v-btn
           color="#3687c9"
           :disabled="!selectedHubId || !fromDate || !toDate"
@@ -114,60 +131,27 @@ SPDX-License-Identifier: Apache-2.0
       No HUB-role partners found.
     </v-alert>
 
-    <v-data-table
+    <HubNetworkTable
       v-if="detail"
-      class="partners-table partners-table--clickable rounded-lg"
-      :headers="headers"
-      hover
-      item-value="roamingPartnerId"
-      :items="rows"
+      action-label="Sent data"
+      :count-columns="countColumns"
+      empty-text="No roaming partners registered for this hub yet."
+      :items="detail.roamingEmsps"
       :loading="loadingDetail"
-      @click:row="onRowClick"
-    >
-      <template #item.identity="{ item }">
-        <div class="py-2">
-          <div class="font-weight-medium" style="color: #153651">
-            {{ item.name ?? `${item.countryCode}/${item.partyId}` }}
-          </div>
-          <div class="text-body-small" style="color: #587474">
-            {{ item.countryCode }}/{{ item.partyId }}
-            <span class="mx-1">·</span>
-            id {{ item.roamingPartnerId }}
-          </div>
-        </div>
-      </template>
-
-      <template #item.totalEnergyKwh="{ item }">
-        {{ formatNumber(item.totalEnergyKwh) }}
-      </template>
-
-      <template #item.actions="{ item }">
-        <v-btn
-          color="#3687c9"
-          size="small"
-          variant="text"
-          @click.stop="openRoamingPartner(item)"
-        >
-          Sent data
-        </v-btn>
-      </template>
-
-      <template #no-data>
-        <div class="py-8 text-center text-medium-emphasis">
-          No roaming partners registered for this hub yet.
-        </div>
-      </template>
-    </v-data-table>
+      @open="openRoamingPartner"
+    />
   </div>
 </template>
 
 <script lang="ts" setup>
-  import type { HubCpoView, HubOverview, RoamingEmspSummary } from '@/types/partner'
+  import type { HubCpoView, HubOverview } from '@/types/partner'
+  import type { CdrSheetsBy } from '@/utils/hubCdrExport'
   import { computed, onMounted, ref, watch } from 'vue'
   import { useRouter } from 'vue-router'
   import { fetchHubCpoCdrExport, fetchHubCpoView, fetchHubs } from '@/api/hub'
-  import { amountOf } from '@/api/partners'
+  import HubNetworkTable from '@/components/HubNetworkTable.vue'
   import { downloadExcelWorkbook } from '@/utils/excel'
+  import { buildHubCdrExportSheets } from '@/utils/hubCdrExport'
 
   const router = useRouter()
   const hubs = ref<HubOverview[]>([])
@@ -177,35 +161,17 @@ SPDX-License-Identifier: Apache-2.0
   const loadingDetail = ref(false)
   const error = ref<string | null>(null)
 
-  const headers = [
-    { title: 'Roaming partner', key: 'identity', sortable: false },
+  const countColumns = [
     { title: 'Tokens', key: 'tokenCount' },
     { title: 'Tx ended', key: 'sessionCount' },
     { title: 'CDRs sent', key: 'cdrCount' },
-    { title: 'Energy (kWh)', key: 'totalEnergyKwh' },
-    { title: 'Total cost', key: 'costLabel', sortable: false },
-    { title: '', key: 'actions', sortable: false },
-  ]
+  ] as const
 
-  const rows = ref<Array<RoamingEmspSummary & { costLabel: string }>>([])
-
-  watch(detail, value => {
-    rows.value = (value?.roamingEmsps ?? []).map(r => ({
-      ...r,
-      costLabel:
-        r.totalCost.map(c => `${c.amount.toFixed(2)} ${c.currency}`).join(', ') || '—',
-    }))
-  })
-
-  function openRoamingPartner (item: RoamingEmspSummary) {
+  function openRoamingPartner (roamingPartnerId: number) {
     router.push({
       name: 'cpo-roaming-detail',
-      params: { id: String(item.roamingPartnerId) },
+      params: { id: String(roamingPartnerId) },
     })
-  }
-
-  function onRowClick (_event: unknown, row: { item: RoamingEmspSummary }) {
-    openRoamingPartner(row.item)
   }
 
   function toDateInput (date: Date): string {
@@ -220,21 +186,13 @@ SPDX-License-Identifier: Apache-2.0
   const toDate = ref(toDateInput(lastOfMonth))
   const dateMenuOpen = ref(false)
   const dateRangeModel = ref<Date[]>([firstOfMonth, lastOfMonth])
+  const sheetsBy = ref<CdrSheetsBy>('network')
   const exporting = ref(false)
   const exportError = ref<string | null>(null)
 
   const dateRangeLabel = computed(() =>
     fromDate.value && toDate.value ? `${fromDate.value} → ${toDate.value}` : '',
   )
-
-  // Display/export at most 4 decimals
-  function formatNumber (value: number) {
-    return value.toLocaleString(undefined, { maximumFractionDigits: 4 })
-  }
-
-  function round4 (value: number): number {
-    return Math.round(value * 10_000) / 10_000
-  }
 
   function onDateRangeSelected (value: Date[]) {
     if (value.length < 2) {
@@ -265,34 +223,10 @@ SPDX-License-Identifier: Apache-2.0
         return
       }
 
-      const totalsRows = groups.map(g => ({
-        countryCode: g.countryCode,
-        partyId: g.partyId,
-        cdrCount: g.cdrCount,
-        totalEnergyKwh: round4(g.totalEnergyKwh),
-        ...Object.fromEntries(g.totalCost.map(c => [`total_${c.currency}`, round4(c.amount)])),
-      }))
-
-      const sheets = [
-        { name: 'Totals', rows: totalsRows },
-        ...groups.map(g => ({
-          name: `${g.countryCode}-${g.partyId}`,
-          rows: g.cdrs.map(cdr => ({
-            ocpiCdrId: cdr.ocpiCdrId,
-            sessionId: cdr.sessionId ?? '',
-            startDateTime: cdr.startDateTime ?? '',
-            endDateTime: cdr.endDateTime ?? '',
-            totalEnergyKwh: round4(cdr.totalEnergy ?? 0),
-            currency: cdr.currency,
-            totalCost: round4(amountOf(cdr.totalCost)),
-          })),
-        })),
-      ]
-
       const hubPartyId = hubs.value.find(h => h.id === selectedHubId.value)?.partyId ?? selectedHubId.value
       downloadExcelWorkbook(
         `hub-${hubPartyId}-cdrs-${fromDate.value}-to-${toDate.value}.xlsx`,
-        sheets,
+        buildHubCdrExportSheets(groups, sheetsBy.value),
       )
     } catch (error_) {
       exportError.value = error_ instanceof Error ? error_.message : String(error_)
@@ -339,16 +273,6 @@ SPDX-License-Identifier: Apache-2.0
 </script>
 
 <style scoped>
-.partners-table {
-  background: #ffffff !important;
-  border: 1px solid #c5d3d3;
-  overflow: hidden;
-}
-
-:deep(.partners-table--clickable .v-data-table__tr) {
-  cursor: pointer;
-}
-
 .export-card {
   background: #ffffff !important;
   border: 1px solid #c5d3d3;
