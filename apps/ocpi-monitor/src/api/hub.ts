@@ -640,6 +640,8 @@ interface RawRoamingPartnerIdentity {
   id: number
   countryCode: string
   partyId: string
+  /** RoamingPartners.name, which also names the network (see utils/network) */
+  name: string | null
 }
 
 function mapCdrExportRow (
@@ -647,6 +649,7 @@ function mapCdrExportRow (
   identity: RawRoamingPartnerIdentity,
 ): HubCdrExportRow {
   return {
+    name: identity.name,
     countryCode: identity.countryCode,
     partyId: identity.partyId,
     ocpiCdrId: row.ocpiCdrId,
@@ -675,6 +678,7 @@ function groupCdrExportRows (
   const byId = new Map<
     number,
     {
+      name: string | null
       countryCode: string
       partyId: string
       cdrCount: number
@@ -692,6 +696,7 @@ function groupCdrExportRows (
     let entry = byId.get(row.roamingPartnerId)
     if (!entry) {
       entry = {
+        name: identity.name,
         countryCode: identity.countryCode,
         partyId: identity.partyId,
         cdrCount: 0,
@@ -726,6 +731,7 @@ const HUB_EMSP_CDR_EXPORT_QUERY = `
       id
       countryCode
       partyId
+      name
     }
     Cdrs(
       where: {
@@ -780,6 +786,7 @@ const HUB_CPO_CDR_EXPORT_QUERY = `
       id
       countryCode
       partyId
+      name
     }
     Cdrs(
       where: {

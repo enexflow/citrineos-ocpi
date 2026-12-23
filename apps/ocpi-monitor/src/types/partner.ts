@@ -270,6 +270,8 @@ export interface RoamingEmspDetail {
 
 /** One CDR row for the hub-level, date-ranged CDR export (Excel). */
 export interface HubCdrExportRow {
+  /** Roaming partner name, which also names its network */
+  name: string | null
   countryCode: string
   partyId: string
   ocpiCdrId: string
@@ -283,6 +285,8 @@ export interface HubCdrExportRow {
 
 /** One roaming partner's CDRs for the hub-level export — a Totals row plus its own detail sheet. */
 export interface HubCdrExportGroup {
+  /** Roaming partner name, which also names its network */
+  name: string | null
   countryCode: string
   partyId: string
   cdrCount: number

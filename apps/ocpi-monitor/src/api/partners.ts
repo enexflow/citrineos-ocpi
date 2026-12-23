@@ -26,6 +26,7 @@ import {
   fetchPartnerIdentity,
   type PartnerIdentity,
 } from './partnerIdentity'
+import { sentSessionCost, type SentSessionTariff } from './sentSessionCost'
 import { latestCdrByKey, sentCdrByTransactionDbId } from './sessionCdrLink'
 
 export interface AggregateCount {
@@ -950,6 +951,9 @@ const SENT_SESSIONS_PAGE_QUERY = `
       updatedAt
       Tariff {
         currency
+        TariffElements(order_by: { id: asc }, limit: 1) {
+          priceComponents
+        }
       }
       Authorization {
         idToken
@@ -1049,7 +1053,7 @@ interface SentSessionsPageResult {
     totalKwh: unknown
     totalCost: unknown
     updatedAt: string | null
-    Tariff: { currency: string } | null
+    Tariff: SentSessionTariff | null
     Authorization: {
       idToken: string | null
       TenantPartner: Party | null
@@ -1207,7 +1211,8 @@ export async function fetchSentSessionsPage (
           status: sentStatus(row.chargingState, row.endTime),
           startDateTime: iso(row.startTime),
           kwh: num(row.totalKwh),
-          totalCost: num(row.totalCost),
+          // Core never fills Transactions.totalCost: show what we send partners instead
+          totalCost: num(row.totalCost) ?? sentSessionCost(row.totalKwh, row.Tariff),
           currency: row.Tariff?.currency ?? null,
           lastUpdated: iso(row.updatedAt),
           hasCdr: false,
