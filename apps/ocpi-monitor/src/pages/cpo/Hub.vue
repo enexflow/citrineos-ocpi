@@ -72,22 +72,6 @@ SPDX-License-Identifier: Apache-2.0
           </v-card>
         </v-menu>
 
-        <div>
-          <div class="text-body-small mb-1" style="color: #587474">
-            One detail sheet per
-          </div>
-          <v-btn-toggle
-            v-model="sheetsBy"
-            color="#3687c9"
-            density="compact"
-            mandatory
-            variant="outlined"
-          >
-            <v-btn value="network">Network</v-btn>
-            <v-btn value="operation">Operation (CC/PID)</v-btn>
-          </v-btn-toggle>
-        </div>
-
         <v-btn
           color="#3687c9"
           :disabled="!selectedHubId || !fromDate || !toDate"
@@ -145,7 +129,6 @@ SPDX-License-Identifier: Apache-2.0
 
 <script lang="ts" setup>
   import type { HubCpoView, HubOverview } from '@/types/partner'
-  import type { CdrSheetsBy } from '@/utils/hubCdrExport'
   import { computed, onMounted, ref, watch } from 'vue'
   import { useRouter } from 'vue-router'
   import { fetchHubCpoCdrExport, fetchHubCpoView, fetchHubs } from '@/api/hub'
@@ -186,7 +169,6 @@ SPDX-License-Identifier: Apache-2.0
   const toDate = ref(toDateInput(lastOfMonth))
   const dateMenuOpen = ref(false)
   const dateRangeModel = ref<Date[]>([firstOfMonth, lastOfMonth])
-  const sheetsBy = ref<CdrSheetsBy>('network')
   const exporting = ref(false)
   const exportError = ref<string | null>(null)
 
@@ -226,7 +208,7 @@ SPDX-License-Identifier: Apache-2.0
       const hubPartyId = hubs.value.find(h => h.id === selectedHubId.value)?.partyId ?? selectedHubId.value
       downloadExcelWorkbook(
         `hub-${hubPartyId}-cdrs-${fromDate.value}-to-${toDate.value}.xlsx`,
-        buildHubCdrExportSheets(groups, sheetsBy.value),
+        buildHubCdrExportSheets(groups),
       )
     } catch (error_) {
       exportError.value = error_ instanceof Error ? error_.message : String(error_)

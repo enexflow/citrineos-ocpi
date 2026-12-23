@@ -43,33 +43,39 @@ const groups = [
 ]
 
 describe('buildHubCdrExportSheets', () => {
-  it('writes a totals sheet by network and one by operation', () => {
-    const [networks, operations] = buildHubCdrExportSheets(groups, 'network')
+  const sheets = buildHubCdrExportSheets(groups)
 
-    expect(networks.name).toBe('Totals by network')
-    expect(networks.rows).toEqual([
-      { network: 'Greenflux', operations: 'AT/APC, AT/GFF', cdrCount: 3, totalEnergyKwh: 3.7037, total_EUR: 6 },
-      { network: 'AT/X9Z', operations: 'AT/X9Z', cdrCount: 1, totalEnergyKwh: 1.2346, total_EUR: 2 },
-    ])
+  it('starts with the totals by operation, then by network', () => {
+    const [operations, networks] = sheets
+
     expect(operations.name).toBe('Totals by operation')
     expect(operations.rows.map(r => [r.network, r.partyId])).toEqual([
       ['Greenflux', 'APC'],
       ['Greenflux', 'GFF'],
       ['AT/X9Z', 'X9Z'],
     ])
+    expect(networks.name).toBe('Totals by network')
+    expect(networks.rows).toEqual([
+      { network: 'Greenflux', operations: 'AT/APC, AT/GFF', cdrCount: 3, totalEnergyKwh: 3.7037, total_EUR: 6 },
+      { network: 'AT/X9Z', operations: 'AT/X9Z', cdrCount: 1, totalEnergyKwh: 1.2346, total_EUR: 2 },
+    ])
   })
 
-  it('merges a network\'s CDRs into one sheet sorted by start', () => {
-    const sheets = buildHubCdrExportSheets(groups, 'network')
-
-    expect(sheets.map(s => s.name)).toEqual(['Totals by network', 'Totals by operation', 'Greenflux', 'AT/X9Z'])
+  it('then gives each network its merged sheet followed by its operations\' sheets', () => {
+    expect(sheets.map(s => s.name)).toEqual([
+      'Totals by operation',
+      'Totals by network',
+      'Greenflux',
+      'AT-APC Greenflux',
+      'AT-GFF Greenflux',
+      'AT-X9Z',
+    ])
     expect(sheets[2].rows.map(r => r.ocpiCdrId)).toEqual(['A1', 'G1', 'A2'])
     expect(sheets[2].rows[0]).toMatchObject({ network: 'Greenflux', partyId: 'APC', totalCost: 2.4 })
+    expect(sheets[3].rows.map(r => r.ocpiCdrId)).toEqual(['A1', 'A2'])
   })
 
-  it('keeps one sheet per operation, code first, when asked', () => {
-    const sheets = buildHubCdrExportSheets(groups, 'operation')
-
-    expect(sheets.map(s => s.name)).toEqual(['Totals by network', 'Totals by operation', 'AT-APC Greenflux', 'AT-GFF Greenflux', 'AT-X9Z'])
+  it('skips the network sheet of a one-operation network, which would repeat the operation\'s', () => {
+    expect(sheets.filter(s => s.name.includes('X9Z')).map(s => s.name)).toEqual(['AT-X9Z'])
   })
 })
