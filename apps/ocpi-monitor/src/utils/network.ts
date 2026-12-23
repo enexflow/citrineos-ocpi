@@ -5,9 +5,9 @@
 import type { CurrencyAmount } from '@/types/partner'
 
 /**
- * A hub "network" (e.g. Greenflux) spans several operators, each one
+ * A hub "network" (e.g. Greenflux) spans several operations, each one
  * country_code + party_id (AT/APC, AT/GFF, ...). We have no network entity:
- * operators of the same network are registered under the same
+ * operations of the same network are registered under the same
  * RoamingPartners.name, so that name is the grouping key.
  */
 export interface NetworkMember {
@@ -17,29 +17,29 @@ export interface NetworkMember {
 }
 
 export interface NetworkGroup<T extends NetworkMember> {
-  /** Stable key: normalised name, or CC/PID for an unnamed operator */
+  /** Stable key: normalised name, or CC/PID for an unnamed operation */
   key: string
-  /** Display label: the name as typed, or CC/PID for an unnamed operator */
+  /** Display label: the name as typed, or CC/PID for an unnamed operation */
   label: string
-  /** True when the operator has no name and stands alone */
+  /** True when the operation has no name and stands alone */
   unnamed: boolean
   members: T[]
 }
 
-function operatorCode (member: NetworkMember): string {
+function operationCode (member: NetworkMember): string {
   return `${member.countryCode}/${member.partyId}`
 }
 
 /** Trim + case-insensitive, so "GreenFlux " and "Greenflux" group together. */
 export function networkKey (member: NetworkMember): string {
   const name = member.name?.trim()
-  return name ? `name:${name.toLowerCase()}` : `code:${operatorCode(member)}`
+  return name ? `name:${name.toLowerCase()}` : `code:${operationCode(member)}`
 }
 
 /**
- * Group operators by network. Members keep their input order; the label is
+ * Group operations by network. Members keep their input order; the label is
  * the first member's name; named networks come first, sorted by label, then
- * unnamed operators.
+ * unnamed operations.
  */
 export function groupByNetwork<T extends NetworkMember> (members: T[]): NetworkGroup<T>[] {
   const groups = new Map<string, NetworkGroup<T>>()
@@ -50,7 +50,7 @@ export function groupByNetwork<T extends NetworkMember> (members: T[]): NetworkG
       const name = member.name?.trim()
       group = {
         key,
-        label: name || operatorCode(member),
+        label: name || operationCode(member),
         unnamed: !name,
         members: [],
       }
@@ -83,15 +83,15 @@ export interface HubPartnerSummary extends NetworkMember {
   totalCost: CurrencyAmount[]
 }
 
-export type NetworkView = 'network' | 'operator'
+export type NetworkView = 'network' | 'operation'
 
 /**
- * One hub table line: a whole network (several operators, collapsible) or a
- * single operator — alone at the top level, or nested under its network.
+ * One hub table line: a whole network (several operations, collapsible) or a
+ * single operation — alone at the top level, or nested under its network.
  */
 export interface NetworkRowMeta {
   key: string
-  kind: 'network' | 'operator'
+  kind: 'network' | 'operation'
   depth: 0 | 1
   label: string
   sub: string
@@ -115,17 +115,17 @@ function rowCounts<K extends string> (
   ) as Record<K, number>
 }
 
-function operatorTableRow<K extends string, T extends HubPartnerSummary & Record<K, number>> (
+function operationTableRow<K extends string, T extends HubPartnerSummary & Record<K, number>> (
   item: T,
   countKeys: readonly K[],
   depth: 0 | 1,
 ): NetworkTableRow<K> {
   const name = item.name?.trim()
-  const code = operatorCode(item)
+  const code = operationCode(item)
   const id = `id ${item.roamingPartnerId}`
   const meta: NetworkRowMeta = {
     key: `rp:${item.roamingPartnerId}`,
-    kind: 'operator',
+    kind: 'operation',
     depth,
     // Nested under its network, the name is already on the parent row
     label: depth === 1 ? code : (name || code),
@@ -165,12 +165,12 @@ function sortRows<R> (rows: R[], sort: NetworkTableSort | undefined): R[] {
 }
 
 /**
- * Flatten hub partner summaries into table rows. 'operator' view: one row per
- * operator. 'network' view: one row per network with its counts, energy and
- * cost summed, followed by its operators when its row key is in `expanded`; a
- * network of one operator is just that operator's row. With `sort`, operator
- * rows are sorted in 'operator' view; in 'network' view the top-level rows
- * are sorted by their (summed) value and each network's operators among
+ * Flatten hub partner summaries into table rows. 'operation' view: one row per
+ * operation. 'network' view: one row per network with its counts, energy and
+ * cost summed, followed by its operations when its row key is in `expanded`; a
+ * network of one operation is just that operation's row. With `sort`, operation
+ * rows are sorted in 'operation' view; in 'network' view the top-level rows
+ * are sorted by their (summed) value and each network's operations among
  * themselves, so they stay under their network.
  */
 export function buildNetworkTableRows<K extends string, T extends HubPartnerSummary & Record<K, number>> (
@@ -180,13 +180,13 @@ export function buildNetworkTableRows<K extends string, T extends HubPartnerSumm
   expanded: ReadonlySet<string>,
   sort?: NetworkTableSort,
 ): NetworkTableRow<K>[] {
-  if (view === 'operator') {
-    return sortRows(items.map(item => operatorTableRow(item, countKeys, 0)), sort)
+  if (view === 'operation') {
+    return sortRows(items.map(item => operationTableRow(item, countKeys, 0)), sort)
   }
   const blocks: Array<{ head: NetworkTableRow<K>, children: NetworkTableRow<K>[] }> = []
   for (const group of groupByNetwork(items)) {
     if (group.members.length === 1) {
-      blocks.push({ head: operatorTableRow(group.members[0], countKeys, 0), children: [] })
+      blocks.push({ head: operationTableRow(group.members[0], countKeys, 0), children: [] })
       continue
     }
     const key = networkRowKey(group)
@@ -195,7 +195,7 @@ export function buildNetworkTableRows<K extends string, T extends HubPartnerSumm
       kind: 'network',
       depth: 0,
       label: group.label,
-      sub: group.members.map(m => operatorCode(m)).join(' · '),
+      sub: group.members.map(m => operationCode(m)).join(' · '),
       unnamed: false,
       memberCount: group.members.length,
       roamingPartnerId: null,
@@ -205,7 +205,7 @@ export function buildNetworkTableRows<K extends string, T extends HubPartnerSumm
     blocks.push({
       head: { ...meta, ...rowCounts(group.members, countKeys) },
       children: expanded.has(key)
-        ? sortRows(group.members.map(m => operatorTableRow(m, countKeys, 1)), sort)
+        ? sortRows(group.members.map(m => operationTableRow(m, countKeys, 1)), sort)
         : [],
     })
   }

@@ -19,13 +19,13 @@ describe('networkKey', () => {
     expect(networkKey(op('FR', 'X9Z', '   '))).toBe('code:FR/X9Z')
   })
 
-  it('never merges an unnamed operator with a network literally named like its code', () => {
+  it('never merges an unnamed operation with a network literally named like its code', () => {
     expect(networkKey(op('FR', 'X9Z', null))).not.toBe(networkKey(op('DE', 'AAA', 'FR/X9Z')))
   })
 })
 
 describe('groupByNetwork', () => {
-  it('groups operators sharing a name, unnamed ones alone and last', () => {
+  it('groups operations sharing a name, unnamed ones alone and last', () => {
     const groups = groupByNetwork([
       op('AT', 'APC', 'Greenflux'),
       op('FR', 'X9Z', null),
@@ -66,20 +66,20 @@ describe('buildNetworkTableRows', () => {
   ]
   const greenflux = networkRowKey({ key: networkKey(items[0]) })
 
-  it('sums a collapsed network and leaves one-operator networks as operator rows', () => {
+  it('sums a collapsed network and leaves one-operation networks as operation rows', () => {
     const rows = buildNetworkTableRows(items, ['tokenCount'], 'network', new Set())
 
     expect(rows.map(r => [r.kind, r.label, r.sub, r.tokenCount, r.roamingPartnerId])).toEqual([
       ['network', 'Greenflux', 'AT/APC · AT/GFF', 5, null],
-      ['operator', 'Ionity', 'DE/ION · id 3', 7, 3],
-      ['operator', 'FR/X9Z', 'id 4', 0, 4],
+      ['operation', 'Ionity', 'DE/ION · id 3', 7, 3],
+      ['operation', 'FR/X9Z', 'id 4', 0, 4],
     ])
     expect(rows[0].totalEnergyKwh).toBe(15)
     expect(rows[0].totalCost).toEqual(eur(3))
     expect(rows[2].unnamed).toBe(true)
   })
 
-  it('lists an expanded network\'s operators under it', () => {
+  it('lists an expanded network\'s operations under it', () => {
     const rows = buildNetworkTableRows(items, ['tokenCount'], 'network', new Set([greenflux]))
 
     expect(rows.slice(0, 3).map(r => [r.depth, r.label, r.sub])).toEqual([
@@ -89,11 +89,11 @@ describe('buildNetworkTableRows', () => {
     ])
   })
 
-  it('keeps one flat row per operator in operator view', () => {
-    const rows = buildNetworkTableRows(items, ['tokenCount'], 'operator', new Set([greenflux]))
+  it('keeps one flat row per operation in operation view', () => {
+    const rows = buildNetworkTableRows(items, ['tokenCount'], 'operation', new Set([greenflux]))
 
     expect(rows.map(r => r.label)).toEqual(['Greenflux', 'Greenflux', 'Ionity', 'FR/X9Z'])
-    expect(rows.every(r => r.kind === 'operator' && r.depth === 0)).toBe(true)
+    expect(rows.every(r => r.kind === 'operation' && r.depth === 0)).toBe(true)
   })
 })
 
@@ -108,22 +108,22 @@ describe('buildNetworkTableRows sorting', () => {
   const expanded = new Set([networkRowKey({ key: networkKey(items[0]) })])
   const labels = (rows: Array<{ label: string }>) => rows.map(r => r.label)
 
-  it('sorts networks by their totals and keeps operators under their network', () => {
+  it('sorts networks by their totals and keeps operations under their network', () => {
     const rows = buildNetworkTableRows(items, ['tokenCount'], 'network', expanded, { key: 'totalEnergyKwh', order: 'asc' })
 
     expect(labels(rows)).toEqual(['FR/X9Z', 'Ionity', 'Greenflux', 'AT/APC', 'AT/GFF'])
   })
 
-  it('sorts operators inside a network in the same direction', () => {
+  it('sorts operations inside a network in the same direction', () => {
     const rows = buildNetworkTableRows(items, ['tokenCount'], 'network', expanded, { key: 'totalEnergyKwh', order: 'desc' })
 
     expect(labels(rows)).toEqual(['Greenflux', 'AT/GFF', 'AT/APC', 'Ionity', 'FR/X9Z'])
   })
 
-  it('sorts the flat list in operator view, and keeps the order when the sort is cleared', () => {
-    expect(labels(buildNetworkTableRows(items, ['tokenCount'], 'operator', expanded, { key: 'tokenCount', order: 'desc' })))
+  it('sorts the flat list in operation view, and keeps the order when the sort is cleared', () => {
+    expect(labels(buildNetworkTableRows(items, ['tokenCount'], 'operation', expanded, { key: 'tokenCount', order: 'desc' })))
       .toEqual(['Ionity', 'Greenflux', 'Greenflux', 'FR/X9Z'])
-    expect(labels(buildNetworkTableRows(items, ['tokenCount'], 'operator', expanded, { key: 'tokenCount', order: false })))
+    expect(labels(buildNetworkTableRows(items, ['tokenCount'], 'operation', expanded, { key: 'tokenCount', order: false })))
       .toEqual(['Greenflux', 'Greenflux', 'Ionity', 'FR/X9Z'])
   })
 })

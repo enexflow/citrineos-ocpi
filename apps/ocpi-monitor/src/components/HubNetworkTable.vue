@@ -15,7 +15,7 @@ SPDX-License-Identifier: Apache-2.0
         variant="outlined"
       >
         <v-btn value="network">By network</v-btn>
-        <v-btn value="operator">By operator</v-btn>
+        <v-btn value="operation">By operation</v-btn>
       </v-btn-toggle>
 
       <v-btn
@@ -57,7 +57,7 @@ SPDX-License-Identifier: Apache-2.0
                 {{ item.label }}
               </span>
               <v-chip color="#3687c9" size="x-small" variant="tonal">
-                {{ item.memberCount }} operators
+                {{ item.memberCount }} operations
               </v-chip>
             </div>
             <div class="text-body-small" style="color: #587474">
@@ -69,7 +69,7 @@ SPDX-License-Identifier: Apache-2.0
         <div
           v-else
           class="py-2"
-          :class="item.depth === 1 ? 'operator-child' : 'operator-alone'"
+          :class="item.depth === 1 ? 'operation-child' : 'operation-alone'"
         >
           <div class="d-flex align-center flex-wrap ga-2">
             <span class="font-weight-medium" style="color: #153651">
@@ -135,8 +135,8 @@ SPDX-License-Identifier: Apache-2.0
   import { buildNetworkTableRows, groupByNetwork, networkRowKey } from '@/utils/network'
 
   /**
-   * Hub partners table, grouped by network (operators registered under the
-   * same RoamingPartners.name) with an operator-by-operator view. Shared by
+   * Hub partners table, grouped by network (operations registered under the
+   * same RoamingPartners.name) with an operation-by-operation view. Shared by
    * the CPO and eMSP Hub pages, which only differ by their count columns.
    */
   const props = defineProps<{
@@ -167,7 +167,7 @@ SPDX-License-Identifier: Apache-2.0
   ])
 
   // The table only records which column was clicked: rows come out of
-  // buildNetworkTableRows already sorted, with operators kept under their
+  // buildNetworkTableRows already sorted, with operations kept under their
   // network, and a comparator that always ties tells the table to keep that
   // order instead of sorting the flat list itself.
   const sortBy = ref<NetworkTableSort[]>([])
@@ -252,11 +252,11 @@ SPDX-License-Identifier: Apache-2.0
   font-weight: 600;
 }
 
-.operator-alone {
+.operation-alone {
   padding-left: 36px;
 }
 
-.operator-child {
+.operation-child {
   margin-left: 11px;
   padding-left: 25px;
   border-left: 2px solid #c5d3d3;

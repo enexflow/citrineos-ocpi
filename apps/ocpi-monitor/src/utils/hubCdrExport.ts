@@ -7,8 +7,8 @@ import type { CurrencyAmount, HubCdrExportGroup, HubCdrExportRow } from '@/types
 import { amountOf } from '@/api/partners'
 import { groupByNetwork, sumCurrencyAmounts } from './network'
 
-/** One detail sheet per network, or per operator (CC/PID). */
-export type CdrSheetsBy = 'network' | 'operator'
+/** One detail sheet per network, or per operation (CC/PID). */
+export type CdrSheetsBy = 'network' | 'operation'
 
 // Export at most 4 decimals
 function round4 (value: number): number {
@@ -35,10 +35,10 @@ function cdrSheetRow (network: string, cdr: HubCdrExportRow) {
 }
 
 /**
- * Hub CDR export workbook (CPO and eMSP sides alike): a "Networks" sheet (one
- * row per network), an "Operators" sheet (one row per CC/PID, with its
- * network), then one CDR sheet per network — every CDR of its operators,
- * sorted by start — or per operator.
+ * Hub CDR export workbook (CPO and eMSP sides alike): a "Totals by network" sheet (one
+ * row per network), a "Totals by operation" sheet (one row per CC/PID, with its
+ * network), then one CDR sheet per network — every CDR of its operations,
+ * sorted by start — or per operation.
  */
 export function buildHubCdrExportSheets (
   groups: HubCdrExportGroup[],
@@ -48,13 +48,13 @@ export function buildHubCdrExportSheets (
 
   const networksRows = networks.map(n => ({
     network: n.label,
-    operators: n.members.map(g => `${g.countryCode}/${g.partyId}`).join(', '),
+    operations: n.members.map(g => `${g.countryCode}/${g.partyId}`).join(', '),
     cdrCount: n.members.reduce((total, g) => total + g.cdrCount, 0),
     totalEnergyKwh: round4(n.members.reduce((total, g) => total + g.totalEnergyKwh, 0)),
     ...costColumns(sumCurrencyAmounts(n.members.map(g => g.totalCost))),
   }))
 
-  const operatorsRows = networks.flatMap(n =>
+  const operationsRows = networks.flatMap(n =>
     n.members.map(g => ({
       network: n.label,
       countryCode: g.countryCode,
@@ -71,7 +71,7 @@ export function buildHubCdrExportSheets (
     return { name: n.label, rows: cdrs.map(cdr => cdrSheetRow(n.label, cdr)) }
   })
 
-  const sheetPerOperator = (): ExcelSheet[] => networks.flatMap(n =>
+  const sheetPerOperation = (): ExcelSheet[] => networks.flatMap(n =>
     n.members.map(g => ({
       // CC-PID first so it survives Excel's 31-char sheet name cut
       name: n.unnamed ? `${g.countryCode}-${g.partyId}` : `${g.countryCode}-${g.partyId} ${n.label}`,
@@ -80,8 +80,8 @@ export function buildHubCdrExportSheets (
   )
 
   return [
-    { name: 'Networks', rows: networksRows },
-    { name: 'Operators', rows: operatorsRows },
-    ...(sheetsBy === 'network' ? sheetPerNetwork() : sheetPerOperator()),
+    { name: 'Totals by network', rows: networksRows },
+    { name: 'Totals by operation', rows: operationsRows },
+    ...(sheetsBy === 'network' ? sheetPerNetwork() : sheetPerOperation()),
   ]
 }

@@ -43,16 +43,16 @@ const groups = [
 ]
 
 describe('buildHubCdrExportSheets', () => {
-  it('writes a Networks and an Operators sheet', () => {
-    const [networks, operators] = buildHubCdrExportSheets(groups, 'network')
+  it('writes a totals sheet by network and one by operation', () => {
+    const [networks, operations] = buildHubCdrExportSheets(groups, 'network')
 
-    expect(networks.name).toBe('Networks')
+    expect(networks.name).toBe('Totals by network')
     expect(networks.rows).toEqual([
-      { network: 'Greenflux', operators: 'AT/APC, AT/GFF', cdrCount: 3, totalEnergyKwh: 3.7037, total_EUR: 6 },
-      { network: 'AT/X9Z', operators: 'AT/X9Z', cdrCount: 1, totalEnergyKwh: 1.2346, total_EUR: 2 },
+      { network: 'Greenflux', operations: 'AT/APC, AT/GFF', cdrCount: 3, totalEnergyKwh: 3.7037, total_EUR: 6 },
+      { network: 'AT/X9Z', operations: 'AT/X9Z', cdrCount: 1, totalEnergyKwh: 1.2346, total_EUR: 2 },
     ])
-    expect(operators.name).toBe('Operators')
-    expect(operators.rows.map(r => [r.network, r.partyId])).toEqual([
+    expect(operations.name).toBe('Totals by operation')
+    expect(operations.rows.map(r => [r.network, r.partyId])).toEqual([
       ['Greenflux', 'APC'],
       ['Greenflux', 'GFF'],
       ['AT/X9Z', 'X9Z'],
@@ -62,14 +62,14 @@ describe('buildHubCdrExportSheets', () => {
   it('merges a network\'s CDRs into one sheet sorted by start', () => {
     const sheets = buildHubCdrExportSheets(groups, 'network')
 
-    expect(sheets.map(s => s.name)).toEqual(['Networks', 'Operators', 'Greenflux', 'AT/X9Z'])
+    expect(sheets.map(s => s.name)).toEqual(['Totals by network', 'Totals by operation', 'Greenflux', 'AT/X9Z'])
     expect(sheets[2].rows.map(r => r.ocpiCdrId)).toEqual(['A1', 'G1', 'A2'])
     expect(sheets[2].rows[0]).toMatchObject({ network: 'Greenflux', partyId: 'APC', totalCost: 2.4 })
   })
 
-  it('keeps one sheet per operator, code first, when asked', () => {
-    const sheets = buildHubCdrExportSheets(groups, 'operator')
+  it('keeps one sheet per operation, code first, when asked', () => {
+    const sheets = buildHubCdrExportSheets(groups, 'operation')
 
-    expect(sheets.map(s => s.name)).toEqual(['Networks', 'Operators', 'AT-APC Greenflux', 'AT-GFF Greenflux', 'AT-X9Z'])
+    expect(sheets.map(s => s.name)).toEqual(['Totals by network', 'Totals by operation', 'AT-APC Greenflux', 'AT-GFF Greenflux', 'AT-X9Z'])
   })
 })

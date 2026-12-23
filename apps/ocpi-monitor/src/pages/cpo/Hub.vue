@@ -13,7 +13,7 @@ SPDX-License-Identifier: Apache-2.0
         </h1>
         <p class="text-body-medium mb-0" style="color: #587474">
           Roaming partners relayed through a hub, grouped by network:
-          operators registered under the same name roll up into one row.
+          operations registered under the same name roll up into one row.
           Open one to see its own tokens, transactions and CDRs.
         </p>
       </div>
@@ -84,7 +84,7 @@ SPDX-License-Identifier: Apache-2.0
             variant="outlined"
           >
             <v-btn value="network">Network</v-btn>
-            <v-btn value="operator">Operator (CC/PID)</v-btn>
+            <v-btn value="operation">Operation (CC/PID)</v-btn>
           </v-btn-toggle>
         </div>
 
